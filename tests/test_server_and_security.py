@@ -349,6 +349,64 @@ def _iter_repo_files() -> list[Path]:
     return sorted(files)
 
 
+def test_cloudrun_iam_oidc_auth_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+    import time
+
+    def _make_jwt(claims: dict[str, object], sig: str = "SIGNATURE_REMOVED_BY_GOOGLE") -> str:
+        hdr = base64.urlsafe_b64encode(b'{"alg":"RS256"}').rstrip(b"=").decode()
+        body = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
+        return f"{hdr}.{body}.{sig}"
+
+    allowed_sa = "service-880601596687@gcp-sa-discoveryengine.iam.gserviceaccount.com"
+    valid_claims = {
+        "iss": "https://accounts.google.com",
+        "email": allowed_sa,
+        "email_verified": True,
+        "exp": int(time.time()) + 300,
+    }
+    tok = _make_jwt(valid_claims)
+
+    settings = replace(
+        _make_settings(tmp_path, monkeypatch, api_token="static-tok"),
+        trust_cloudrun_iam=True,
+        allowed_oidc_emails=[allowed_sa],
+    )
+    client = TestClient(create_app(settings=settings, mount_adk=False))
+
+    # Fail closed when K_SERVICE is unset (local / non-Cloud Run).
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    assert client.get("/api/v1/environments", headers={"Authorization": f"Bearer {tok}"}).status_code == 401
+    assert client.get("/api/v1/environments", headers={"X-Serverless-Authorization": f"Bearer {tok}"}).status_code == 401
+
+    # On Cloud Run (K_SERVICE set), both Authorization and X-Serverless-Authorization succeed.
+    monkeypatch.setenv("K_SERVICE", "agentops-prod")
+    assert client.get("/api/v1/environments", headers={"Authorization": f"Bearer {tok}"}).status_code == 200
+    assert client.get("/api/v1/environments", headers={"X-Serverless-Authorization": f"Bearer {tok}"}).status_code == 200
+    assert client.get("/api/v1/environments", headers={"X-Serverless-Authorization": f"bearer {tok}"}).status_code == 200
+    assert client.get("/auth/me", headers={"X-Serverless-Authorization": f"Bearer {tok}"}).json()["authenticated"] is True
+
+    # Reject forged signature, wrong email, unverified email, expired token, untrusted Origin.
+    for bad in (
+        _make_jwt(valid_claims, sig="forged"),
+        _make_jwt({**valid_claims, "email": "evil@example.com"}),
+        _make_jwt({**valid_claims, "email_verified": False}),
+        _make_jwt({**valid_claims, "exp": int(time.time()) - 600}),
+        _make_jwt({**valid_claims, "iss": "https://evil.example.com"}),
+    ):
+        assert client.get("/api/v1/environments", headers={"Authorization": f"Bearer {bad}"}).status_code == 401
+
+    assert (
+        client.get(
+            "/api/v1/environments",
+            headers={"X-Serverless-Authorization": f"Bearer {tok}", "Origin": "https://evil.example.com"},
+        ).status_code
+        == 403
+    )
+
+
 def test_static_repo_security_and_hygiene_checks() -> None:
     violations: list[str] = []
     files = _iter_repo_files()

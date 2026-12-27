@@ -271,41 +271,89 @@ def _has_valid_bearer(auth_header: str | None, expected_token: str | None) -> bo
     )
 
 
-def _verify_cloudrun_iam_token(
+def _extract_bearer_token(auth_header: str | None) -> str | None:
+    if not auth_header:
+        return None
+    scheme, sep, rest = auth_header.strip().partition(" ")
+    if not sep or scheme.lower() != "bearer":
+        return None
+    token = rest.strip()
+    return token or None
+
+
+def _inspect_cloudrun_iam_token(
     auth_header: str | None,
     allowed_emails: frozenset[str] | list[str] | None,
-) -> bool:
+) -> tuple[bool, str, dict[str, Any]]:
     """Validate identity claims on a Cloud Run IAM-verified OIDC JWT whose signature was stripped.
 
-    Cloud Run replaces the signature of verified `Authorization: Bearer` OIDC tokens with
-    `SIGNATURE_REMOVED_BY_GOOGLE` to prevent replay.
+    Returns ``(ok, reason, safe_meta)`` with zero raw tokens, signatures, or user PII.
+    Cloud Run replaces the signature of verified `Authorization` / `X-Serverless-Authorization`
+    OIDC tokens with `SIGNATURE_REMOVED_BY_GOOGLE` to prevent replay.
     TODO(security): NEVER enable AGENTOPS_TRUST_CLOUDRUN_IAM=true on an `--allow-unauthenticated`
     Cloud Run service; enable ONLY when Cloud Run IAM enforces `roles/run.invoker`.
     """
-    if not os.environ.get("K_SERVICE") or not allowed_emails:
-        return False
-    if not auth_header or not auth_header.startswith("Bearer "):
-        return False
-    token = auth_header.removeprefix("Bearer ").strip()
+    meta: dict[str, Any] = {
+        "has_k_service": bool(os.environ.get("K_SERVICE")),
+        "allowed_count": len(allowed_emails) if allowed_emails else 0,
+    }
+    if not meta["has_k_service"] or not allowed_emails:
+        return False, "disabled_or_no_allowlist", meta
+    if not auth_header:
+        return False, "missing_header", meta
+    token = _extract_bearer_token(auth_header)
+    if not token:
+        return False, "non_bearer_scheme", meta
     parts = token.split(".")
-    if len(parts) != 3 or parts[2] != "SIGNATURE_REMOVED_BY_GOOGLE":
-        return False
+    if len(parts) != 3:
+        meta["sig_tag"] = "non_jwt"
+        meta["parts"] = len(parts)
+        return False, "not_three_part_jwt", meta
+    if parts[2] == "SIGNATURE_REMOVED_BY_GOOGLE":
+        meta["sig_tag"] = "stripped"
+    elif parts[2]:
+        meta["sig_tag"] = "other"
+        return False, "signature_not_stripped", meta
+    else:
+        meta["sig_tag"] = "empty"
+        return False, "signature_empty", meta
     try:
         padded = parts[1] + ("=" * (-len(parts[1]) % 4))
         claims = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
     except Exception:
-        return False
+        return False, "invalid_payload_encoding", meta
     if not isinstance(claims, dict):
-        return False
-    if claims.get("iss") not in {"https://accounts.google.com", "accounts.google.com"}:
-        return False
-    if claims.get("email_verified") is not True:
-        return False
+        return False, "payload_not_object", meta
+    iss = str(claims.get("iss") or "")
+    meta["iss_ok"] = iss in {"https://accounts.google.com", "accounts.google.com"}
+    if not meta["iss_ok"]:
+        return False, "untrusted_issuer", meta
+    meta["email_verified"] = claims.get("email_verified") is True
+    if not meta["email_verified"]:
+        return False, "email_not_verified", meta
     exp = claims.get("exp")
     if isinstance(exp, (int, float)) and exp < time.time() - 60:
-        return False
+        return False, "token_expired", meta
     email = str(claims.get("email") or "").strip().lower()
-    return email in allowed_emails
+    if email.endswith(".gserviceaccount.com"):
+        meta["caller_kind"] = "sa"
+        meta["caller_sa"] = email
+    elif email:
+        meta["caller_kind"] = "user"
+    else:
+        meta["caller_kind"] = "unknown"
+    if email not in allowed_emails:
+        return False, "email_not_allowed", meta
+    return True, "ok", meta
+
+
+def _verify_cloudrun_iam_token(
+    auth_header: str | None,
+    allowed_emails: frozenset[str] | list[str] | None,
+) -> bool:
+    """Validate identity claims on a Cloud Run IAM-verified OIDC JWT whose signature was stripped."""
+    ok, _reason, _meta = _inspect_cloudrun_iam_token(auth_header, allowed_emails)
+    return ok
 
 
 def _verify_google_oidc(
@@ -314,10 +362,10 @@ def _verify_google_oidc(
     allowed_emails: frozenset[str] | list[str] | None = None,
 ) -> bool:
     """Verify a Google-signed OIDC ID token against `audience` and optional email allow-list."""
-    if not audience or not auth_header or not auth_header.startswith("Bearer "):
+    if not audience or not auth_header:
         return False
-    token = auth_header.removeprefix("Bearer ").strip()
-    if token.count(".") != 2:
+    token = _extract_bearer_token(auth_header)
+    if not token or token.count(".") != 2:
         return False
     try:
         from google.auth.transport import requests as google_requests
@@ -587,36 +635,90 @@ class _SecurityGuardMiddleware:
             )
             if not is_allowed_preflight:
                 auth_header = headers.get("authorization")
-                if auth_header:
-                    if _has_valid_bearer(auth_header, self.api_token):
-                        scope.setdefault("state", {})["auth_mode"] = "bearer"
-                    elif self.trust_cloudrun_iam and _verify_cloudrun_iam_token(
-                        auth_header, self.allowed_oidc_emails
-                    ):
-                        scope.setdefault("state", {})["auth_mode"] = "oidc"
-                    elif self.oidc_audience and await asyncio.to_thread(
+                xsa_header = headers.get("x-serverless-authorization")
+                origin_allowed = (not origin) or (origin in self.allowed_origins)
+                auth_mode: str | None = None
+                diag: dict[str, Any] | None = None
+
+                if auth_header and _has_valid_bearer(auth_header, self.api_token):
+                    auth_mode = "bearer"
+                elif self.trust_cloudrun_iam and (xsa_header or auth_header):
+                    xsa_ok, xsa_reason, xsa_meta = _inspect_cloudrun_iam_token(
+                        xsa_header, self.allowed_oidc_emails
+                    )
+                    auth_ok, auth_reason, auth_meta = (
+                        (False, "skipped", {})
+                        if xsa_ok
+                        else _inspect_cloudrun_iam_token(
+                            auth_header, self.allowed_oidc_emails
+                        )
+                    )
+                    if xsa_ok or auth_ok:
+                        if not origin_allowed:
+                            await self._send_error(
+                                scope,
+                                wrapped_receive,
+                                send,
+                                status_code=403,
+                                detail="Origin not allowed",
+                            )
+                            return
+                        auth_mode = "oidc"
+                    else:
+                        diag = {
+                            "has_auth": bool(auth_header),
+                            "has_xsa": bool(xsa_header),
+                            "xsa_reason": xsa_reason,
+                            "auth_reason": auth_reason,
+                            "xsa_sig_tag": xsa_meta.get("sig_tag"),
+                            "auth_sig_tag": auth_meta.get("sig_tag"),
+                            "xsa_caller_kind": xsa_meta.get("caller_kind"),
+                            "auth_caller_kind": auth_meta.get("caller_kind"),
+                            "xsa_caller_sa": xsa_meta.get("caller_sa"),
+                            "auth_caller_sa": auth_meta.get("caller_sa"),
+                            "has_k_service": bool(os.environ.get("K_SERVICE")),
+                        }
+
+                if auth_mode is None and auth_header and self.oidc_audience:
+                    if await asyncio.to_thread(
                         _verify_google_oidc,
                         auth_header,
                         self.oidc_audience,
                         self.allowed_oidc_emails,
                     ):
-                        scope.setdefault("state", {})["auth_mode"] = "oidc"
-                    else:
-                        await self._send_error(
-                            scope,
-                            wrapped_receive,
-                            send,
-                            status_code=401,
-                            detail="Authentication required",
-                            extra_headers={"WWW-Authenticate": "Bearer"},
-                        )
-                        return
-                elif self.api_token:
+                        if not origin_allowed:
+                            await self._send_error(
+                                scope,
+                                wrapped_receive,
+                                send,
+                                status_code=403,
+                                detail="Origin not allowed",
+                            )
+                            return
+                        auth_mode = "oidc"
+
+                if auth_mode is not None:
+                    scope.setdefault("state", {})["auth_mode"] = auth_mode
+                elif not auth_header and self.api_token:
                     session_id = _extract_cookie(
                         headers.get("cookie"), SESSION_COOKIE_NAME
                     )
                     csrf_token = self.session_store.get(session_id)
                     if csrf_token is None:
+                        if self.trust_cloudrun_iam:
+                            log_json(
+                                "WARNING",
+                                "Auth rejected",
+                                path=path,
+                                method=method,
+                                reason="no_auth_header_or_session",
+                                has_auth=False,
+                                has_xsa=bool(xsa_header),
+                                has_x_goog_email=bool(
+                                    headers.get("x-goog-authenticated-user-email")
+                                ),
+                                diag=diag,
+                            )
                         await self._send_error(
                             scope,
                             wrapped_receive,
@@ -642,6 +744,20 @@ class _SecurityGuardMiddleware:
                             return
                     scope.setdefault("state", {})["auth_mode"] = "cookie"
                 else:
+                    if self.trust_cloudrun_iam:
+                        log_json(
+                            "WARNING",
+                            "Auth rejected",
+                            path=path,
+                            method=method,
+                            reason="invalid_bearer_or_oidc",
+                            has_auth=bool(auth_header),
+                            has_xsa=bool(xsa_header),
+                            has_x_goog_email=bool(
+                                headers.get("x-goog-authenticated-user-email")
+                            ),
+                            diag=diag,
+                        )
                     await self._send_error(
                         scope,
                         wrapped_receive,
@@ -1028,18 +1144,23 @@ def create_app(
         session_id = request.cookies.get(SESSION_COOKIE_NAME)
         csrf_token = session_store.get(session_id) if token_configured else None
         auth_header = request.headers.get("authorization")
+        xsa_header = request.headers.get("x-serverless-authorization")
+        origin = request.headers.get("origin")
+        origin_allowed = (not origin) or (origin in allowed_origins)
         authenticated = csrf_token is not None or _has_valid_bearer(auth_header, cfg.api_token)
-        if not authenticated and auth_header:
-            if cfg.trust_cloudrun_iam and _verify_cloudrun_iam_token(
-                auth_header, frozenset(cfg.allowed_oidc_emails)
+        if not authenticated and origin_allowed and (auth_header or xsa_header):
+            allowed_set = frozenset(cfg.allowed_oidc_emails)
+            if cfg.trust_cloudrun_iam and (
+                _verify_cloudrun_iam_token(xsa_header, allowed_set)
+                or _verify_cloudrun_iam_token(auth_header, allowed_set)
             ):
                 authenticated = True
-            elif cfg.oidc_audience:
+            elif auth_header and cfg.oidc_audience:
                 authenticated = await asyncio.to_thread(
                     _verify_google_oidc,
                     auth_header,
                     cfg.oidc_audience,
-                    frozenset(cfg.allowed_oidc_emails),
+                    allowed_set,
                 )
             if authenticated and csrf_token is None:
                 csrf_token = "oidc"
