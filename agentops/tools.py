@@ -552,6 +552,10 @@ def open_pr_and_deploy_dev(
     target_url: str | None = None,
     updated_selector: str | None = None,
     run_id: str | None = None,
+    deploy_workflow: str | None = None,
+    dev_verify_url: str | None = None,
+    issue_number: int | None = None,
+    check_commands: list[str] | None = None,
 ) -> ScraperVerification:
     """Open a fix PR and verify in dev, enforcing HITL approval from `env.permissions`."""
     if not approved and (
@@ -613,18 +617,23 @@ def open_pr_and_deploy_dev(
             branch=branch,
             sha=existing_sha,
         )
-        checks = client.run_pytest_on_repo_snapshot(clean_repo, branch)
+        checks = client.run_pytest_on_repo_snapshot(
+            clean_repo,
+            branch,
+            check_commands=check_commands or list(env.check_commands),
+        )
 
+        verify_url = (dev_verify_url or "").strip() or target_url
         selector_note = ""
         selector_ok = True
-        if updated_selector and target_url:
+        if updated_selector and verify_url:
             try:
-                live_check = fetch_url_text(target_url, selector=updated_selector)
+                live_check = fetch_url_text(verify_url, selector=updated_selector)
                 mc = int(live_check.get("matched_count") or 0)
                 samples = live_check.get("sample_values") or []
                 selector_ok = mc > 0
                 selector_note = (
-                    f"- Live selector check (`{updated_selector}` on `{target_url}`): "
+                    f"- Live selector check (`{updated_selector}` on `{verify_url}`): "
                     f"**{mc} match(es)** (samples: {samples[:3]})"
                 )
             except Exception as exc:
@@ -658,6 +667,8 @@ def open_pr_and_deploy_dev(
         ]
         if selector_note:
             body_lines.append(selector_note)
+        if issue_number is not None:
+            body_lines.extend(["", f"Closes #{int(issue_number)}"])
         body_lines.extend(
             [
                 "",
@@ -678,6 +689,25 @@ def open_pr_and_deploy_dev(
             head=branch,
             base=base_branch,
         )
+        deploy_triggered = False
+        deploy_note = ""
+        clean_deploy_wf = (deploy_workflow or "").strip() or None
+        if clean_deploy_wf:
+            try:
+                client.dispatch_workflow(
+                    clean_repo,
+                    clean_deploy_wf,
+                    ref=branch,
+                    inputs={
+                        "scraper": safe_name,
+                        "environment": env.name,
+                        "pr_number": str(pr.get("number") or ""),
+                    },
+                )
+                deploy_triggered = True
+                deploy_note = f" Dispatched dev deploy workflow `{clean_deploy_wf}` on `{branch}`."
+            except (GitHubAPIError, ValueError) as exc:
+                deploy_note = f" Dev deploy workflow `{clean_deploy_wf}` skipped/failed: {exc}."
     finally:
         if owns_client:
             client.close()
@@ -686,7 +716,7 @@ def open_pr_and_deploy_dev(
     pr_num = pr.get("number")
     details = (
         f"Opened PR #{pr_num} on {clean_repo} ({branch} -> {base_branch}); "
-        f"pytest: {pytest_summary}."
+        f"pytest: {pytest_summary}.{deploy_note}"
     )
     if selector_note:
         details = f"{details} {selector_note}"
@@ -696,6 +726,8 @@ def open_pr_and_deploy_dev(
         details=details,
         pr_url=pr_url,
         deployed_env=env.name,
+        deploy_triggered=deploy_triggered,
+        deploy_workflow=clean_deploy_wf if deploy_triggered else None,
     )
 
 

@@ -1,0 +1,39 @@
+name: dev-ci
+description: "CI/CD and DevOps triage snapshot for diagnosing failing GitHub Actions pipelines and drafting verified fix PRs."
+base_image: python:3.13-slim
+packages:
+  - pytest
+  - ruff
+  - httpx
+system_packages:
+  - git
+secrets:
+  GITHUB_TOKEN: projects/YOUR_PROJECT/secrets/github-token/versions/latest
+mcp_servers:
+  - name: agentops-github
+    transport: streamable_http
+    url_env: GITHUB_MCP_URL
+    auth_header_env: GITHUB_MCP_TOKEN
+    tool_filter:
+      - get_pull_request
+      - list_workflow_runs
+model_tier_default: coder
+check_commands:
+  - pytest
+  - ruff
+permissions:
+  allowed_roles:
+    - engineer
+    - platform
+  can_edit:
+    - platform
+  hitl_required_tools:
+    - open_pr
+    - merge_pr
+    - trigger_workflow
+    - deploy_prod
+  allowed_workspace_paths:
+    - "."
+cpu: "1"
+memory: "1Gi"
+max_instances: 5

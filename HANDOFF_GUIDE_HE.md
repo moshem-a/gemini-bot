@@ -54,17 +54,18 @@
 
 ---
 
-## השוואה כנה: Grokbot היום vs. AgentOps
+## השוואה כנה: Grokbot / Grokbuild היום vs. AgentOps (v3)
 
-| קריטריון | Grokbot היום | AgentOps (ADK 2.0 + Cloud Run + Antigravity Plugin) |
+| קריטריון | Grokbot / Grokbuild היום | AgentOps v3 (ADK 2.0 + Cloud Run + Gemini Enterprise) |
 | :--- | :--- | :--- |
-| **סביבות הרצה (Snapshots)** | סביבה אבסטרקטית ומנוהלת (בלי לנהל VMs ובלי עלות תשתית נפרדת — משלמים על טוקנים) | אותו קונספט אבסטרקטי דרך `environments/*.yaml` → Cloud Run (`--min-instances=0`, Scale-to-Zero), בלי לנהל VMs; עלות compute שולית לריצה |
-| **תזמור Workflows** | חוויה שיחתית נוחה ומהירה מעל ריפו הגדרות ("חיילים") | ADK 2.0 Graph `Workflow` דטרמיניסטי עם תקרת איטרציות קשיחה (`1–5`) מעל אותו קונספט של ריפו הגדרות |
-| **מודלים ועלות** | גבוהה מאוד בטוקנים בעומסים גדולים (מנוע מרכזי יקר) | Tiering שקוף ב-`config/models.yaml` (`gemini-4-hydrogen` / `gemini-4-neon` / `gemini-4-argon`) + Flex (50%) + Implicit Caching (95%) + SP (10%) |
-| **אבטחה ו-Secrets** | מנוהל בתוך פלטפורמת צד ג' (פחות שליטה על גבול הרשת וה-IAM) | Vertex AI ADC (Zero-Key), קונטיינר `non-root`, Google Secret Manager, ו-HMAC ל-webhooks תחת חשבון ה-GCP שלכם |
-| **בקרה (HITL)** | מנוהל לפי הגדרות הבוט | שער מובנה בקוד שעוצר אוטומטית לפני `open_pr`, `merge_pr`, `deploy_dev`, `deploy_prod` עד אישור מפורש |
-| **שימוש ללא מתכנת** | חוויית יצירה מיידית ו"קלה" במיוחד | הוספת קובץ `bots/<name>.yaml` בדקות + הפעלה מ-`adk web` או מהפלאגין ב-Antigravity / Gemini Agent |
-| **פער אמיתי (שקיפות מלאה)** | מוצר SaaS בשל שכבר מחובר ליום-יום הקיים שלכם | כרגע זה PoC שמחליף את הליבה; לפני פרודקשן מלא צריך Rate Limiter מבוזר (Redis/Cloud Armor), אימות IAM/IAP במקום Bearer token, וצמצום IAM פר-secret (מתועד ב-`TODO(security)`) |
+| **סביבות הרצה (Snapshots)** | סביבה אבסטרקטית ומנוהלת (VM מנוהל עם Pre-warmed Builds) | פרופילי `environments/*.yaml` (`dev-python`, `dev-scraper`, `dev-ci`, ו-`lightweight` ללא כלי פיתוח למשימות GTM/Ops) → Cloud Run (`--min-instances=0`, Scale-to-Zero) + אכיפת RBAC (`AGENTOPS_ROLE_MAP`) |
+| **ריפו "חיילים" וזיכרון מתמשך** | ריפו הוראות + שמירת מסקנות ומעקב עבודה בין ריצות | `instruction_repo`/`instruction_path` + `memory_repo`/`memory_path` (`none`/`read`/`append`/`pr`) + אחסון GCS מתמשך (`AGENTOPS_STATE_BUCKET`) ששורד restart ב-Cloud Run |
+| **1. Architect Agent** | שיחתי ועמוק לרכיבים חדשים | `architect` פוליגלוטי (עד 10 קבצים, עד 3 ריפויים מקבילים, `focus_files`), עד 2 סבבי ביקורת עצמית (`refine_passes=2`), המשך מ-`previous_run_id` ופתיחת ADR PR |
+| **2. PR Review Loop** | פינג-פונג `Reviewer` ↔ `Developer` | `pr_review` תחום (`1–5` איטרציות, עד 6 קבצים), `pytest` + `ruff`, בחירת `reviewer_tier` (`coder` או `security`), ותקרת תקציב (`max_cost_usd` / `max_tokens`) |
+| **3. Scraping Fleet** | צי סקרייפרים: ניטור → באג → תיקון → PR → Deploy ל-Dev → אימות | `fleets/scrapers.yaml` + `scraping_fleet_batch` מקבילי (עד 4 בו-זמנית), פתיחת GitHub Issue בכישלון (`Closes #N`), שער HITL, פתיחת PR, טריגר `deploy_workflow` ב-GitHub Actions ואימות מחדש |
+| **4. CI/CD, Non-Dev & Triggers** | משימות פשוטות ללא סביבה, CI/CD, `@Build` ותזמונים | `ci_triage` לכשלי GitHub Actions/לוגים, בוטים `lightweight` (`gtm-ops-assistant`, `repo-soldier-template`), webhooks ל-`pull_request`, `workflow_run`, `issues` (`agentops`), ו-`@agentops` ב-`issue_comment`, התראות Slack/Discord (`notify_webhook_env`), וסנכרון Cloud Scheduler (`agentops sync-schedules --apply`) |
+| **מודלים ועלות** | גבוהה בטוקנים (מנוע מרכזי יקר) | Tiering + בחירת מודל חלופי מאושר בתוך הטיר (`model_override` מול `alternatives`), תקרות תקציב, Implicit Caching (95%) ו-SP (10%). *(הערה: Flex אינו נתמך ב-Vertex AI ל-`gemini-4-hydrogen`)* |
+| **פער אמיתי (שקיפות מלאה)** | נותן גם **דפדפן מאומת + VM מתמיד 24/7** להתחברות לפורטלים בלי API/MCP (כולל השהיה ב-CAPTCHA) | Cloud Run מיועד ל-API / GitHub / MCP / Webhooks (ללא VM שולחני מתמיד או התחברות דפדפן לפורטלים בלי API — לצורך זה מחברים שרת MCP חיצוני כמו Playwright/Slack/Jira); Pre-warmed Builds רצים דרך Cloud Build CI |
 
 ---
 

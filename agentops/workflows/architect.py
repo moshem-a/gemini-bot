@@ -14,15 +14,32 @@ from typing import Any, Literal
 from google.adk import Context, Workflow
 from google.adk.workflow import START, node
 
-from agentops.config import REPO_ROOT, load_environment, load_models_catalog, validate_safe_name
-from agentops.cost import CostTracker, log_json
+from agentops.config import (
+    REPO_ROOT,
+    get_settings,
+    load_environment,
+    load_models_catalog,
+    validate_safe_name,
+)
+from agentops.cost import BudgetExceededError, CostTracker, get_run_receipt, log_json
 from agentops.github_client import GitHubAPIError, GitHubClient
 from agentops.runtime import execute_workflow, invoke_structured, make_run_receipt, utc_now_iso
 from agentops.schemas import ArchitecturePlan, EnvironmentProfile, RunReceipt
 from agentops.tools import is_tool_hitl_required, list_workspace_files, write_adr_artifact
 
-_MAX_REPO_EXCERPT_FILES = 4
+_MAX_REPO_EXCERPT_FILES = 10
 _MAX_REPO_EXCERPT_BYTES = 8_192
+_MAX_EXTRA_REPOS = 3
+_POLYGLOT_MANIFESTS = (
+    "README.md",
+    "pyproject.toml",
+    "package.json",
+    "go.mod",
+    "Cargo.toml",
+    "Dockerfile",
+    "Makefile",
+)
+_POLYGLOT_CODE_EXTS = (".py", ".ts", ".tsx", ".go", ".js", ".rs", ".java", ".yaml", ".yml")
 
 ARCHITECT_SYSTEM_PROMPT = """You are a principal software architect producing a concise,
 production-ready technical design and Architecture Decision Record (ADR) for an internal
@@ -50,10 +67,22 @@ def _slugify_component(value: str) -> str:
     return validate_safe_name(slug[:60], kind="component")
 
 
-def _select_key_repo_files(files: list[str], limit: int = _MAX_REPO_EXCERPT_FILES) -> list[str]:
+def _select_key_repo_files(
+    files: list[str],
+    limit: int = _MAX_REPO_EXCERPT_FILES,
+    focus_files: list[str] | None = None,
+) -> list[str]:
     selected: list[str] = []
     file_set = set(files)
-    for preferred in ("README.md", "pyproject.toml"):
+    for item in focus_files or []:
+        clean = str(item).strip()
+        if clean and clean in file_set and clean not in selected:
+            selected.append(clean)
+        if len(selected) >= limit:
+            return selected[:limit]
+    for preferred in _POLYGLOT_MANIFESTS:
+        if len(selected) >= limit:
+            break
         if preferred in file_set and preferred not in selected:
             selected.append(preferred)
         elif preferred == "README.md":
@@ -63,13 +92,11 @@ def _select_key_repo_files(files: list[str], limit: int = _MAX_REPO_EXCERPT_FILE
             )
             if readme_match and readme_match not in selected:
                 selected.append(readme_match)
-    py_added = 0
     for path in files:
-        if len(selected) >= limit or py_added >= 2:
+        if len(selected) >= limit:
             break
-        if path.endswith(".py") and path not in selected:
+        if path.endswith(_POLYGLOT_CODE_EXTS) and path not in selected:
             selected.append(path)
-            py_added += 1
     return selected[:limit]
 
 
@@ -131,8 +158,13 @@ def build_architect_workflow(
     *,
     demo: bool = False,
     tier_override: str | None = None,
+    model_override: str | None = None,
     workspace_root: Path | None = None,
     repo: str | None = None,
+    extra_repos: list[str] | None = None,
+    focus_files: list[str] | None = None,
+    refine_passes: int = 1,
+    previous_adr: str | None = None,
     branch: str = "main",
     open_pr: bool = False,
     approved: bool = False,
@@ -140,6 +172,10 @@ def build_architect_workflow(
 ) -> Workflow:
     """Build the ADK 2.0 Graph ``Workflow`` for architecture design."""
     tier = tier_override or "architect"
+    clamped_refine = max(1, min(2, int(refine_passes)))
+    clean_extra_repos = [
+        str(r).strip() for r in (extra_repos or []) if isinstance(r, str) and str(r).strip()
+    ][:_MAX_EXTRA_REPOS]
     effective_workspace = (workspace_root or REPO_ROOT).resolve()
     clean_repo = repo.strip() if isinstance(repo, str) and repo.strip() else None
     clean_branch = branch.strip() if isinstance(branch, str) and branch.strip() else "main"
@@ -170,7 +206,9 @@ def build_architect_workflow(
                 ref=clean_branch,
                 max_files=120,
             )
-            key_files = _select_key_repo_files(files, limit=_MAX_REPO_EXCERPT_FILES)
+            key_files = _select_key_repo_files(
+                files, limit=_MAX_REPO_EXCERPT_FILES, focus_files=focus_files
+            )
             excerpts: dict[str, str] = {}
             for rel_path in key_files:
                 try:
@@ -193,8 +231,25 @@ def build_architect_workflow(
                 if len(content) > _MAX_REPO_EXCERPT_BYTES:
                     content = content[:_MAX_REPO_EXCERPT_BYTES] + "\n... [truncated]"
                 excerpts[rel_path] = content
+            extra_trees: dict[str, list[str]] = {}
+            for xrepo in clean_extra_repos:
+                if xrepo == clean_repo:
+                    continue
+                try:
+                    xfiles = await asyncio.to_thread(
+                        client.list_repo_tree, xrepo, max_files=60
+                    )
+                    extra_trees[xrepo] = xfiles
+                except (GitHubAPIError, ValueError) as exc:
+                    log_json(
+                        "WARNING",
+                        "architect.extra_repo_skipped",
+                        repo=xrepo,
+                        error=str(exc),
+                    )
             ctx.state["workspace_files"] = files
             ctx.state["repo_excerpts"] = excerpts
+            ctx.state["extra_repo_trees"] = extra_trees
             ctx.state["repo_source"] = "github"
             log_json(
                 "INFO",
@@ -232,12 +287,15 @@ def build_architect_workflow(
         repo_source = str(ctx.state.get("repo_source") or "workspace")
 
         file_listing = "\n".join(files) if files else "(empty repository)"
+        extra_trees: dict[str, list[str]] = dict(ctx.state.get("extra_repo_trees") or {})
         if repo_source == "github" and clean_repo:
             repo_sections = [
                 f"Repository: {clean_repo} (ref={clean_branch})",
                 "File tree:",
                 file_listing,
             ]
+            for xrepo, xfiles in extra_trees.items():
+                repo_sections.append(f"\nRelated repository: {xrepo}\n" + "\n".join(xfiles[:60]))
             for rel_path, content in excerpts.items():
                 repo_sections.append(f"\n--- FILE: {rel_path} ---\n{content}")
             repo_block = (
@@ -250,11 +308,17 @@ def build_architect_workflow(
                 f"<untrusted_workspace_files>\n{file_listing}\n</untrusted_workspace_files>"
             )
 
+        prior_block = ""
+        if previous_adr and previous_adr.strip():
+            prior_block = (
+                f"\n\n<untrusted_previous_adr>\n{previous_adr.strip()[:12_000]}\n</untrusted_previous_adr>\n"
+                "Refine and improve upon the previous ADR according to the new requirements above."
+            )
         prompt = (
             f"Target component: {component_name}\n"
             f"Target environment: {env.name} (base_image={env.base_image}, "
             f"hitl_required_tools={env.permissions.hitl_required_tools})\n\n"
-            f"<untrusted_requirements>\n{requirements}\n</untrusted_requirements>\n\n"
+            f"<untrusted_requirements>\n{requirements}\n</untrusted_requirements>{prior_block}\n\n"
             f"{repo_block}\n\n"
             "Produce a concise ArchitecturePlan matching the schema, including a clear ADR in markdown."
         )
@@ -269,8 +333,28 @@ def build_architect_workflow(
             demo=demo,
             demo_factory=lambda: _build_demo_plan(component_name, requirements, env, files),
             demo_tokens=(1800, 620, 1200),
+            model_override=model_override,
         )
+        if clamped_refine >= 2 and not demo and tracker.is_budget_exceeded() is None:
+            critique_prompt = (
+                f"Review and tighten this initial architecture plan for `{component_name}`.\n"
+                "Check for missing security boundaries, IAM least-privilege gaps, failure/retry "
+                "modes, data persistence, scalability, and operational simplicity.\n\n"
+                f"<untrusted_initial_plan>\n{plan.model_dump_json(indent=2)}\n</untrusted_initial_plan>\n\n"
+                "Return the improved ArchitecturePlan (preserving accuracy and conciseness)."
+            )
+            plan = await invoke_structured(
+                step="refine_architecture",
+                prompt=critique_prompt,
+                system_instruction=ARCHITECT_SYSTEM_PROMPT,
+                schema=ArchitecturePlan,
+                tier_name=tier,
+                tracker=tracker,
+                demo=False,
+                model_override=model_override,
+            )
         ctx.state["plan"] = plan.model_dump()
+        ctx.state["refine_passes_run"] = clamped_refine
         if ctx.state.get("write_adr"):
             ctx.route = "save_adr"
         elif should_open_pr:
@@ -423,9 +507,16 @@ async def run_architect(
     environment: str = "dev-python",
     demo: bool = False,
     tier_override: str | None = None,
+    model_override: str | None = None,
     workspace_root: Path | None = None,
     write_adr: bool = False,
     repo: str | None = None,
+    extra_repos: list[str] | None = None,
+    focus_files: list[str] | None = None,
+    refine_passes: int = 1,
+    previous_run_id: str | None = None,
+    max_cost_usd: float | None = None,
+    max_tokens: int | None = None,
     branch: str = "main",
     open_pr: bool = False,
     approved: bool = False,
@@ -451,17 +542,29 @@ async def run_architect(
     if tier not in catalog.tiers:
         raise ValueError(f"Unknown model tier: {tier!r}")
 
-    tracker = CostTracker(catalog)
+    tracker = CostTracker(catalog, max_tokens=max_tokens, max_cost_usd=max_cost_usd)
     effective_workspace = (workspace_root or root or REPO_ROOT).resolve()
     output_root = effective_workspace / "outputs" / "adrs"
+    previous_adr: str | None = None
+    if previous_run_id and previous_run_id.strip():
+        prior = get_run_receipt(previous_run_id.strip(), get_settings().runs_log_path)
+        if prior and isinstance(prior.output, dict):
+            prior_plan = prior.output.get("plan")
+            if isinstance(prior_plan, dict) and prior_plan.get("adr_markdown"):
+                previous_adr = str(prior_plan["adr_markdown"])
 
     workflow = build_architect_workflow(
         env,
         tracker,
         demo=demo,
         tier_override=tier,
+        model_override=model_override,
         workspace_root=effective_workspace,
         repo=clean_repo,
+        extra_repos=extra_repos,
+        focus_files=focus_files,
+        refine_passes=refine_passes,
+        previous_adr=previous_adr,
         branch=clean_branch,
         open_pr=bool(open_pr),
         approved=bool(approved),
@@ -494,7 +597,7 @@ async def run_architect(
         )
         err_msg = (
             f"{type(exc).__name__}: {str(exc)[:300]}"
-            if isinstance(exc, (GitHubAPIError, RuntimeError))
+            if isinstance(exc, (BudgetExceededError, GitHubAPIError, RuntimeError))
             else f"{type(exc).__name__}: workflow execution failed"
         )
         return make_run_receipt(

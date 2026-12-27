@@ -168,6 +168,10 @@ a:hover {
   }
 }
 
+[hidden] {
+  display: none !important;
+}
+
 .center-stage {
   min-height: 100vh;
   display: grid;

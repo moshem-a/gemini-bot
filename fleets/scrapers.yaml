@@ -1,0 +1,20 @@
+version: "1"
+schedule_cron: "0 */2 * * *"
+targets:
+  - name: catalog-scraper
+    environment: dev-scraper
+    branch: main
+    target_url: "https://books.toscrape.com/"
+    selector: "p.broken-price-selector"
+    target_file: "scrapers/catalog_scraper.py"
+    open_issue_on_failure: true
+    enabled: true
+
+  - name: quotes-monitor-healthy
+    environment: dev-scraper
+    branch: main
+    target_url: "https://quotes.toscrape.com/"
+    selector: "span.text"
+    target_file: "scrapers/quotes_scraper.py"
+    open_issue_on_failure: false
+    enabled: true

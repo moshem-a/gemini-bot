@@ -124,12 +124,40 @@ def calculate_cost_usd(
     return round(cost, 8)
 
 
+class BudgetExceededError(RuntimeError):
+    """Raised when a workflow or bot run exceeds its configured token or USD cost budget."""
+
+
 class CostTracker:
     """Accumulates per-step token usage and estimated USD cost for a single run."""
 
-    def __init__(self, catalog: ModelsCatalog) -> None:
+    def __init__(
+        self,
+        catalog: ModelsCatalog,
+        *,
+        max_tokens: int | None = None,
+        max_cost_usd: float | None = None,
+    ) -> None:
         self.catalog = catalog
+        self.max_tokens = int(max_tokens) if max_tokens is not None else None
+        self.max_cost_usd = float(max_cost_usd) if max_cost_usd is not None else None
         self.records: list[TokenUsageRecord] = []
+
+    def is_budget_exceeded(self) -> str | None:
+        """Return a descriptive reason if accumulated usage meets or exceeds a cap, else None."""
+        total_tokens = sum(r.input_tokens + r.output_tokens for r in self.records)
+        if self.max_tokens is not None and total_tokens >= self.max_tokens:
+            return f"Token budget exceeded ({total_tokens} >= {self.max_tokens})"
+        total_cost = sum(r.estimated_cost_usd for r in self.records)
+        if self.max_cost_usd is not None and total_cost >= self.max_cost_usd:
+            return f"Cost budget exceeded (${total_cost:.6f} >= ${self.max_cost_usd:.6f})"
+        return None
+
+    def check_budget(self) -> None:
+        """Raise `BudgetExceededError` if this run has already exhausted its token or cost budget."""
+        reason = self.is_budget_exceeded()
+        if reason is not None:
+            raise BudgetExceededError(reason)
 
     def record(
         self,
@@ -142,8 +170,10 @@ class CostTracker:
         latency_ms: float = 0.0,
         demo: bool = False,
         service_tier_override: str | None = None,
+        model_override: str | None = None,
     ) -> TokenUsageRecord:
         resolved_tier, tier_cfg = resolve_tier(tier, catalog=self.catalog)
+        effective_model = (model_override or "").strip() or tier_cfg.model
         effective_service_tier = service_tier_override or tier_cfg.service_tier
         pricing_cfg = (
             tier_cfg.model_copy(update={"service_tier": effective_service_tier})
@@ -158,7 +188,7 @@ class CostTracker:
         rec = TokenUsageRecord(
             step=step,
             tier=resolved_tier,
-            model=tier_cfg.model,
+            model=effective_model,
             service_tier=effective_service_tier,
             input_tokens=total_in,
             cached_input_tokens=cached_in,

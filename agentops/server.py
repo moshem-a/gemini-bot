@@ -33,12 +33,15 @@ from agentops.config import (
     get_settings,
     list_bots,
     list_environments,
+    list_fleet_targets,
     load_dotenv_if_enabled,
     load_environment,
+    load_fleet_manifest,
     load_models_catalog,
     resolve_within,
     save_bot,
     save_environment,
+    save_fleet_manifest,
     validate_safe_name,
 )
 from agentops.cost import (
@@ -63,14 +66,19 @@ from agentops.schemas import (
     BotDefinition,
     BotGenerateRequest,
     EnvironmentProfile,
+    FleetManifest,
     RunReceipt,
     RunRequest,
 )
+from agentops.scheduler import sync_schedules
+from agentops.state_store import hydrate_state, read_local_bot_memory, sync_file_up
 from agentops.tools import render_env_dockerfile
 from agentops.workflows import (
     run_architect,
+    run_ci_triage,
     run_pr_review,
     run_scraping_fleet,
+    run_scraping_fleet_batch,
 )
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -109,6 +117,12 @@ class _LoginRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     token: str = Field(max_length=512)
+
+
+class _ScheduleSyncRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    apply: bool = False
 
 
 def verify_github_signature(
@@ -344,7 +358,46 @@ def _inspect_cloudrun_iam_token(
         meta["caller_kind"] = "unknown"
     if email not in allowed_emails:
         return False, "email_not_allowed", meta
+    meta["_verified_email"] = email
     return True, "ok", meta
+
+
+def _require_env_role(
+    request: Request, env_name: str, cfg: AppSettings, *, edit: bool = False
+) -> None:
+    """Enforce `EnvironmentProfile.permissions` RBAC when `AGENTOPS_ROLE_MAP` is configured."""
+    if not cfg.role_map:
+        return
+    try:
+        env = load_environment(env_name)
+    except (FileNotFoundError, ValueError):
+        return
+    caller_email = str(getattr(request.state, "caller_email", "") or "").strip().lower()
+    auth_mode = str(getattr(request.state, "auth_mode", "") or "").strip().lower()
+    principal = caller_email or auth_mode
+    caller_roles = set(cfg.role_map.get(principal, []))
+    required = {
+        r.strip().lower()
+        for r in (env.permissions.can_edit if edit else env.permissions.allowed_roles)
+    }
+    if not required or not (caller_roles & required):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Insufficient role to {'edit' if edit else 'use'} environment {env_name!r}",
+        )
+
+
+def _list_unresolved_approvals(receipts: list[RunReceipt]) -> list[RunReceipt]:
+    resolved: set[str] = set()
+    for r in receipts:
+        out = r.output if isinstance(r.output, dict) else {}
+        if out.get("approved_run_id"):
+            resolved.add(str(out["approved_run_id"]))
+        if out.get("rejected_run_id"):
+            resolved.add(str(out["rejected_run_id"]))
+    return [
+        r for r in reversed(receipts) if r.status == "awaiting_approval" and r.run_id not in resolved
+    ]
 
 
 def _verify_cloudrun_iam_token(
@@ -664,6 +717,9 @@ class _SecurityGuardMiddleware:
                             )
                             return
                         auth_mode = "oidc"
+                        verified_email = (xsa_meta if xsa_ok else auth_meta).get("_verified_email")
+                        if verified_email:
+                            scope.setdefault("state", {})["caller_email"] = verified_email
                     else:
                         diag = {
                             "has_auth": bool(auth_header),
@@ -857,6 +913,9 @@ async def _dispatch_run(req: RunRequest, cfg: AppSettings) -> RunReceipt:
     persist_via_runtime = _should_persist_via_runtime(cfg)
 
     workflow = req.workflow
+    model_override = req.model_override or _optional_nonempty_str(payload, "model_override")
+    max_cost_usd = req.max_cost_usd
+    max_tokens = req.max_tokens
     receipt: RunReceipt
     if workflow == "architect":
         component_name = _require_str(payload, "component_name")
@@ -872,6 +931,20 @@ async def _dispatch_run(req: RunRequest, cfg: AppSettings) -> RunReceipt:
         write_adr = _optional_bool(payload, "write_adr", False)
         raw_repo = _optional_nonempty_str(payload, "repo")
         repo = _validate_repo_or_raise(raw_repo) if raw_repo else None
+        raw_extras = payload.get("extra_repos")
+        extra_repos: list[str] | None = None
+        if isinstance(raw_extras, list):
+            extra_repos = [_validate_repo_or_raise(str(r)) for r in raw_extras if str(r).strip()][:3]
+        elif isinstance(raw_extras, str) and raw_extras.strip():
+            extra_repos = [_validate_repo_or_raise(r) for r in raw_extras.split(",") if r.strip()][:3]
+        raw_focus = payload.get("focus_files")
+        focus_files: list[str] | None = None
+        if isinstance(raw_focus, list):
+            focus_files = [str(f).strip() for f in raw_focus if str(f).strip()][:10]
+        elif isinstance(raw_focus, str) and raw_focus.strip():
+            focus_files = [f.strip() for f in raw_focus.split(",") if f.strip()][:10]
+        refine_passes = _optional_int(payload, "refine_passes", 1, minimum=1)
+        previous_run_id = _optional_nonempty_str(payload, "previous_run_id")
         branch = _validate_ref_or_raise(_optional_nonempty_str(payload, "branch") or "main")
         open_pr = _optional_bool(payload, "open_pr", False)
         approved = (
@@ -885,8 +958,15 @@ async def _dispatch_run(req: RunRequest, cfg: AppSettings) -> RunReceipt:
             environment=environment,
             demo=demo,
             tier_override=tier_override,
+            model_override=model_override,
             write_adr=write_adr,
             repo=repo,
+            extra_repos=extra_repos,
+            focus_files=focus_files,
+            refine_passes=refine_passes,
+            previous_run_id=previous_run_id,
+            max_cost_usd=max_cost_usd,
+            max_tokens=max_tokens,
             branch=branch,
             open_pr=open_pr,
             approved=approved,
@@ -907,6 +987,12 @@ async def _dispatch_run(req: RunRequest, cfg: AppSettings) -> RunReceipt:
             or "dev-python"
         )
         validate_safe_name(environment, kind="environment")
+        reviewer_tier = _optional_nonempty_str(payload, "reviewer_tier") or tier_override
+        if reviewer_tier is not None:
+            validate_safe_name(reviewer_tier, kind="model tier")
+        developer_tier = _optional_nonempty_str(payload, "developer_tier")
+        if developer_tier is not None:
+            validate_safe_name(developer_tier, kind="model tier")
         diff_override = _optional_str(payload, "diff_override")
         post_review = _optional_bool(payload, "post_review", True)
         push_fixes = _optional_bool(payload, "push_fixes", True)
@@ -916,6 +1002,11 @@ async def _dispatch_run(req: RunRequest, cfg: AppSettings) -> RunReceipt:
             environment=environment,
             demo=demo,
             max_iterations=max_iterations,
+            reviewer_tier_override=reviewer_tier,
+            developer_tier_override=developer_tier,
+            model_override=model_override,
+            max_cost_usd=max_cost_usd,
+            max_tokens=max_tokens,
             diff_override=diff_override,
             post_review=post_review,
             push_fixes=push_fixes,
@@ -947,6 +1038,9 @@ async def _dispatch_run(req: RunRequest, cfg: AppSettings) -> RunReceipt:
             or "scrapers/catalog_scraper.py"
         )
         branch = _validate_ref_or_raise(_optional_nonempty_str(payload, "branch") or "main")
+        open_issue_on_failure = _optional_bool(payload, "open_issue_on_failure", False)
+        deploy_workflow = _optional_nonempty_str(payload, "deploy_workflow")
+        dev_verify_url = _optional_nonempty_str(payload, "dev_verify_url")
         receipt = await run_scraping_fleet(
             scraper_name=scraper_name,
             environment=environment,
@@ -958,6 +1052,71 @@ async def _dispatch_run(req: RunRequest, cfg: AppSettings) -> RunReceipt:
             selector=selector,
             target_file=target_file,
             branch=branch,
+            open_issue_on_failure=open_issue_on_failure,
+            deploy_workflow=deploy_workflow,
+            dev_verify_url=dev_verify_url,
+            tier_override=tier_override,
+            model_override=model_override,
+            max_cost_usd=max_cost_usd,
+            max_tokens=max_tokens,
+            persist=persist_via_runtime,
+        )
+    elif workflow == "scraping_fleet_batch":
+        raw_names = payload.get("target_names")
+        target_names: list[str] | None = None
+        if isinstance(raw_names, list):
+            target_names = [str(n).strip() for n in raw_names if str(n).strip()]
+        only_enabled = _optional_bool(payload, "only_enabled", True)
+        approved = (
+            req.approved
+            if "approved" in fields_set
+            else _optional_bool(payload, "approved", False)
+        )
+        receipt = await run_scraping_fleet_batch(
+            target_names=target_names,
+            only_enabled=only_enabled,
+            approved=approved,
+            demo=demo,
+            persist=persist_via_runtime,
+        )
+    elif workflow == "ci_triage":
+        raw_repo = _optional_nonempty_str(payload, "repo")
+        repo = _validate_repo_or_raise(raw_repo) if raw_repo else None
+        branch = _validate_ref_or_raise(_optional_nonempty_str(payload, "branch") or "main")
+        environment = (
+            explicit_env
+            or _optional_nonempty_str(payload, "environment")
+            or "dev-ci"
+        )
+        validate_safe_name(environment, kind="environment")
+        wf_run_raw = payload.get("workflow_run_id")
+        workflow_run_id = (
+            _optional_int(payload, "workflow_run_id", 1, minimum=1)
+            if wf_run_raw not in (None, "", 0)
+            else None
+        )
+        log_excerpt = _optional_str(payload, "log_excerpt")
+        open_issue = _optional_bool(payload, "open_issue", False)
+        open_pr = _optional_bool(payload, "open_pr", False)
+        approved = (
+            req.approved
+            if "approved" in fields_set
+            else _optional_bool(payload, "approved", False)
+        )
+        receipt = await run_ci_triage(
+            repo=repo,
+            branch=branch,
+            environment=environment,
+            workflow_run_id=workflow_run_id,
+            log_excerpt=log_excerpt,
+            open_issue=open_issue,
+            open_pr=open_pr,
+            approved=approved,
+            demo=demo,
+            tier_override=tier_override,
+            model_override=model_override,
+            max_cost_usd=max_cost_usd,
+            max_tokens=max_tokens,
             persist=persist_via_runtime,
         )
     elif workflow == "bot":
@@ -976,6 +1135,13 @@ async def _dispatch_run(req: RunRequest, cfg: AppSettings) -> RunReceipt:
         url_override = _optional_nonempty_str(payload, "url_override") or _optional_nonempty_str(
             payload, "target_url"
         )
+        selector_override = _optional_nonempty_str(payload, "selector")
+        pr_num_raw = payload.get("pr_number")
+        pr_number = (
+            _optional_int(payload, "pr_number", 1, minimum=1)
+            if pr_num_raw not in (None, "", 0)
+            else None
+        )
         receipt = await run_declarative_bot(
             bot_name,
             prompt,
@@ -983,6 +1149,11 @@ async def _dispatch_run(req: RunRequest, cfg: AppSettings) -> RunReceipt:
             approved=approved,
             repo_override=repo_override,
             url_override=url_override,
+            selector_override=selector_override,
+            model_override=model_override,
+            pr_number=pr_number,
+            max_cost_usd=max_cost_usd,
+            max_tokens=max_tokens,
             persist=persist_via_runtime,
         )
     else:
@@ -990,6 +1161,8 @@ async def _dispatch_run(req: RunRequest, cfg: AppSettings) -> RunReceipt:
 
     if not persist_via_runtime:
         append_run_receipt(receipt, cfg.runs_log_path)
+        if cfg.state_bucket:
+            sync_file_up(cfg.runs_log_path, ".agentops/runs.jsonl", bucket=cfg.state_bucket)
     return receipt
 
 
@@ -1008,6 +1181,8 @@ def create_app(
 ) -> FastAPI:
     """Construct the hardened AgentOps FastAPI application."""
     cfg = settings if settings is not None else get_settings()
+    if cfg.state_bucket:
+        hydrate_state(runs_log_path=cfg.runs_log_path, bucket=cfg.state_bucket)
     allowed_origins = [origin.strip() for origin in cfg.allowed_origins if origin.strip()]
     if any("*" in origin for origin in allowed_origins):
         raise ValueError("Wildcard CORS origin '*' is not permitted")
@@ -1174,15 +1349,20 @@ def create_app(
     @app.get("/api/v1/status")
     async def get_status() -> dict[str, Any]:
         integrations = await check_integrations(cfg)
+        receipts = load_run_receipts(cfg.runs_log_path)
         return {
             "github": integrations["github"],
             "gemini": integrations["gemini"],
             "default_repo": cfg.default_repo,
             "allowed_scraper_hosts": list(cfg.allowed_scraper_hosts),
+            "state_bucket_configured": bool(cfg.state_bucket),
+            "rbac_enforced": bool(cfg.role_map),
             "counts": {
                 "environments": len(list_environments()),
                 "bots": len(list_bots()),
-                "runs": len(load_run_receipts(cfg.runs_log_path)),
+                "runs": len(receipts),
+                "fleet_targets": len(list_fleet_targets()),
+                "pending_approvals": len(_list_unresolved_approvals(receipts)),
             },
         }
 
@@ -1191,7 +1371,8 @@ def create_app(
         return {"environments": [env.model_dump() for env in list_environments()]}
 
     @app.post("/api/v1/environments", status_code=201)
-    async def create_environment(body: EnvironmentProfile) -> dict[str, Any]:
+    async def create_environment(request: Request, body: EnvironmentProfile) -> dict[str, Any]:
+        _require_env_role(request, body.name, cfg, edit=True)
         try:
             save_environment(body)
         except (ValueError, FileNotFoundError) as exc:
@@ -1292,6 +1473,37 @@ def create_app(
             ) from None
         return {"bot": bot.model_dump(), "cost": cost}
 
+    @app.get("/api/v1/bots/{name}/memory")
+    async def get_bot_memory(name: str) -> dict[str, Any]:
+        try:
+            validate_safe_name(name, kind="bot")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_sanitize_error(exc, cfg)) from None
+        content = read_local_bot_memory(name)
+        return {"bot_name": name, "has_memory": bool(content), "content": content}
+
+    @app.get("/api/v1/approvals")
+    async def get_pending_approvals() -> dict[str, Any]:
+        pending = _list_unresolved_approvals(load_run_receipts(cfg.runs_log_path))
+        return {"approvals": [r.model_dump() for r in pending[:50]]}
+
+    @app.get("/api/v1/fleet")
+    async def get_fleet() -> dict[str, Any]:
+        return load_fleet_manifest().model_dump()
+
+    @app.post("/api/v1/fleet", status_code=200)
+    async def update_fleet(request: Request, body: FleetManifest) -> dict[str, Any]:
+        _require_env_role(request, "dev-scraper", cfg, edit=True)
+        save_fleet_manifest(body)
+        return body.model_dump()
+
+    @app.post("/api/v1/schedules/sync")
+    async def run_schedule_sync(body: _ScheduleSyncRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(sync_schedules, apply=body.apply)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=_sanitize_error(exc, cfg)) from None
+
     @app.get("/api/v1/models")
     async def get_models() -> dict[str, Any]:
         return load_models_catalog().model_dump()
@@ -1370,6 +1582,9 @@ def create_app(
                         selector=out.get("selector"),
                         target_file=out.get("target_file") or "scrapers/catalog_scraper.py",
                         branch=out.get("branch") or "main",
+                        deploy_workflow=out.get("deploy_workflow"),
+                        dev_verify_url=out.get("dev_verify_url"),
+                        issue_number=out.get("issue_number"),
                         resume_diagnosis=out.get("diagnosis"),
                         persist=False,
                     )
@@ -1385,6 +1600,17 @@ def create_app(
                         approved=True,
                         persist=False,
                     )
+                elif receipt.workflow == "ci_triage":
+                    resumed = await run_ci_triage(
+                        repo=out.get("repo"),
+                        branch=out.get("branch") or "main",
+                        environment=receipt.environment,
+                        demo=(receipt.mode == "demo"),
+                        open_pr=True,
+                        approved=True,
+                        resume_diagnosis=out.get("diagnosis"),
+                        persist=False,
+                    )
                 elif receipt.workflow == "bot":
                     resumed = await run_declarative_bot(
                         str(out["bot_name"]),
@@ -1393,6 +1619,9 @@ def create_app(
                         approved=True,
                         repo_override=out.get("repo"),
                         url_override=out.get("target_url"),
+                        selector_override=out.get("selector"),
+                        pr_number=out.get("pr_number"),
+                        resume_proposed_change=out.get("proposed_change"),
                         persist=False,
                     )
                 else:
@@ -1423,7 +1652,16 @@ def create_app(
                 in_flight_approvals.discard(run_id)
 
     @app.post("/api/v1/runs", response_model=RunReceipt)
-    async def create_run(run_request: RunRequest) -> dict[str, Any]:
+    async def create_run(request: Request, run_request: RunRequest) -> dict[str, Any]:
+        target_env = run_request.environment
+        if run_request.workflow == "bot" and run_request.bot_name:
+            try:
+                from agentops.config import load_bot as _load_bot
+
+                target_env = _load_bot(run_request.bot_name).environment
+            except Exception:
+                pass
+        _require_env_role(request, target_env, cfg, edit=False)
         try:
             receipt = await _dispatch_run(run_request, cfg)
         except (
@@ -1528,6 +1766,88 @@ def create_app(
                 )
             return JSONResponse(receipt.model_dump(), status_code=200)
 
+        if event_name == "workflow_run" and data.get("action") == "completed":
+            wf_run = data.get("workflow_run")
+            repository = data.get("repository")
+            repo = repository.get("full_name") if isinstance(repository, dict) else None
+            conclusion = wf_run.get("conclusion") if isinstance(wf_run, dict) else None
+            if conclusion == "failure" and isinstance(repo, str) and _REPO_RE.match(repo.strip()):
+                head_branch = str((wf_run or {}).get("head_branch") or "main")
+                wf_id = (wf_run or {}).get("id")
+                receipt = await run_ci_triage(
+                    repo=repo.strip(),
+                    branch=_validate_ref_or_raise(head_branch),
+                    workflow_run_id=int(wf_id) if isinstance(wf_id, int) and wf_id > 0 else None,
+                    open_issue=False,
+                    open_pr=False,
+                    approved=False,
+                    demo=cfg.default_demo,
+                )
+                return JSONResponse(receipt.model_dump(), status_code=200)
+
+        if event_name == "issues" and data.get("action") == "opened":
+            issue = data.get("issue") if isinstance(data.get("issue"), dict) else {}
+            repository = data.get("repository") if isinstance(data.get("repository"), dict) else {}
+            repo = repository.get("full_name")
+            labels = {
+                str(lb.get("name") or "").strip().lower()
+                for lb in (issue.get("labels") or [])
+                if isinstance(lb, dict)
+            }
+            if "agentops" in labels and isinstance(repo, str) and _REPO_RE.match(repo.strip()):
+                num = issue.get("number")
+                title = str(issue.get("title") or "issue")
+                issue_body = str(issue.get("body") or "")
+                receipt = await run_architect(
+                    component_name=f"issue-{num}" if isinstance(num, int) else "issue-design",
+                    requirements=f"{title}\n\n{issue_body[:4000]}",
+                    repo=repo.strip(),
+                    open_pr=False,
+                    approved=False,
+                    demo=cfg.default_demo,
+                )
+                return JSONResponse(receipt.model_dump(), status_code=200)
+
+        if event_name == "issue_comment" and data.get("action") == "created":
+            sender = data.get("sender") if isinstance(data.get("sender"), dict) else {}
+            if str(sender.get("type") or "").lower() == "bot":
+                return JSONResponse({"status": "ignored", "reason": "bot_sender"}, status_code=200)
+            comment = data.get("comment") if isinstance(data.get("comment"), dict) else {}
+            issue = data.get("issue") if isinstance(data.get("issue"), dict) else {}
+            repository = data.get("repository") if isinstance(data.get("repository"), dict) else {}
+            repo = repository.get("full_name")
+            comment_body = str(comment.get("body") or "").strip()
+            cmd_line = next(
+                (ln.strip() for ln in comment_body.splitlines() if ln.strip().lower().startswith("@agentops")),
+                "",
+            )
+            if cmd_line and isinstance(repo, str) and _REPO_RE.match(repo.strip()):
+                parts = cmd_line.split()
+                sub = parts[1].lower() if len(parts) > 1 else "status"
+                if sub == "review" and isinstance(issue.get("pull_request"), dict) and isinstance(issue.get("number"), int):
+                    receipt = await run_pr_review(
+                        repo=repo.strip(),
+                        pr_number=int(issue["number"]),
+                        demo=cfg.default_demo,
+                    )
+                    return JSONResponse(receipt.model_dump(), status_code=200)
+                if sub == "architect":
+                    comp = re.sub(r"[^a-z0-9_-]+", "-", " ".join(parts[2:]).lower()).strip("-") or f"issue-{issue.get('number', 'draft')}"
+                    receipt = await run_architect(
+                        component_name=comp[:50],
+                        requirements=str(issue.get("title") or comp),
+                        repo=repo.strip(),
+                        open_pr=False,
+                        approved=False,
+                        demo=cfg.default_demo,
+                    )
+                    return JSONResponse(receipt.model_dump(), status_code=200)
+                if sub == "status":
+                    return JSONResponse(
+                        {"status": "ok", "command": "status", "runs": len(load_run_receipts(cfg.runs_log_path))},
+                        status_code=200,
+                    )
+
         return JSONResponse(
             {"status": "ignored", "event": event_name}, status_code=200
         )
@@ -1576,7 +1896,7 @@ def build_a2a_agent_card_dict(public_url: str) -> dict[str, Any]:
             "drafting, and custom YAML bot scenarios without replacing developers' coding IDE."
         ),
         "url": f"{base}/a2a/agentops",
-        "version": "0.2.0",
+        "version": "0.3.0",
         "preferredTransport": "JSONRPC",
         "defaultInputModes": ["text/plain"],
         "defaultOutputModes": ["text/plain"],
@@ -1609,10 +1929,31 @@ def build_a2a_agent_card_dict(public_url: str) -> dict[str, Any]:
             },
             {
                 "id": "custom-bots",
-                "name": "Custom Automation Bots",
-                "description": "List, create from plain language, and run declarative YAML automation bots.",
-                "tags": ["bots", "yaml", "automation", "triage"],
+                "name": "Custom Automation Bots & Memory",
+                "description": "List, create from plain language, read persistent memory, and run repo-backed declarative YAML bots (including lightweight non-dev GTM/ops).",
+                "tags": ["bots", "yaml", "memory", "gtm", "automation"],
                 "examples": ["List open PRs in moshem-a/gemini-bot-sandbox using stale-pr-watcher"],
+            },
+            {
+                "id": "scraping-fleet-batch",
+                "name": "Multi-Target Scraping Fleet Batch",
+                "description": "Run all enabled scrapers from fleets/scrapers.yaml concurrently, file GitHub bug issues on failure, and trigger optional dev deploy hooks.",
+                "tags": ["scraping", "fleet", "batch", "monitoring"],
+                "examples": ["List fleet scrapers and run the scraping fleet batch"],
+            },
+            {
+                "id": "ci-cd-triage",
+                "name": "CI/CD Failure Triage",
+                "description": "Inspect failing GitHub Actions workflow runs or pasted logs, diagnose root cause, and open HITL-gated fix PRs or issues.",
+                "tags": ["ci", "cd", "actions", "triage", "devops"],
+                "examples": ["Triage the latest failing CI run in moshem-a/gemini-bot-sandbox"],
+            },
+            {
+                "id": "approvals-and-costs",
+                "name": "HITL Approvals & Cost Governance",
+                "description": "List pending approvals, approve/reject runs after explicit confirmation, inspect recent runs, schedules, and monthly cost savings.",
+                "tags": ["hitl", "approvals", "costs", "scheduler"],
+                "examples": ["Show pending approvals and monthly cost summary against a $20000 baseline"],
             },
         ],
     }

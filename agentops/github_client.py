@@ -20,6 +20,7 @@ from agentops.config import resolve_within
 from agentops.cost import redact_sensitive
 
 _REPO_RE = re.compile(r"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+_WORKFLOW_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.ya?ml\Z")
 _REF_RE = re.compile(r"\A[A-Za-z0-9._/-]{1,128}\Z")
 _HEX_SHA_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _SKIP_TREE_DIRS = frozenset({".git", ".venv", "__pycache__", "node_modules"})
@@ -591,6 +592,106 @@ class GitHubClient:
         data = self._request("POST", f"/repos/{clean_repo}/issues", json_body=payload)
         return data if isinstance(data, dict) else {"raw": data}
 
+    def list_issues(
+        self,
+        repo: str,
+        *,
+        state: str = "open",
+        labels: list[str] | None = None,
+        per_page: int = 20,
+    ) -> list[dict[str, Any]]:
+        """List non-PR issues for `repo` filtered by `state` and optional `labels`."""
+        clean_repo = _validate_repo(repo)
+        if state not in _VALID_PR_STATES:
+            raise ValueError(f"Invalid issue state {state!r}")
+        limit = max(1, min(100, int(per_page)))
+        params: dict[str, Any] = {"state": state, "per_page": limit}
+        if labels:
+            params["labels"] = ",".join(str(lb).strip() for lb in labels if str(lb).strip())
+        data = self._request("GET", f"/repos/{clean_repo}/issues", params=params)
+        if not isinstance(data, list):
+            raise GitHubAPIError(500, "Unexpected response listing issues")
+        return [
+            item
+            for item in data
+            if isinstance(item, dict) and "pull_request" not in item
+        ]
+
+    def comment_on_issue_or_pr(
+        self, repo: str, issue_number: int, *, body: str
+    ) -> dict[str, Any]:
+        """Post an issue/PR comment on `repo`."""
+        clean_repo = _validate_repo(repo)
+        num = _validate_pr_number(issue_number)
+        if not isinstance(body, str) or not body.strip():
+            raise ValueError("Comment body must be non-empty")
+        data = self._request(
+            "POST",
+            f"/repos/{clean_repo}/issues/{num}/comments",
+            json_body={"body": body.strip()[:65_000]},
+        )
+        return data if isinstance(data, dict) else {"raw": data}
+
+    def list_workflow_runs(
+        self,
+        repo: str,
+        *,
+        status: str | None = None,
+        branch: str | None = None,
+        per_page: int = 15,
+    ) -> list[dict[str, Any]]:
+        """List recent GitHub Actions workflow runs for `repo`."""
+        clean_repo = _validate_repo(repo)
+        limit = max(1, min(50, int(per_page)))
+        params: dict[str, Any] = {"per_page": limit}
+        if status and status.strip():
+            params["status"] = status.strip()
+        if branch and branch.strip():
+            params["branch"] = _validate_ref(branch.strip())
+        data = self._request("GET", f"/repos/{clean_repo}/actions/runs", params=params)
+        runs = data.get("workflow_runs") if isinstance(data, dict) else None
+        if not isinstance(runs, list):
+            return []
+        return [item for item in runs if isinstance(item, dict)]
+
+    def list_workflow_run_jobs(self, repo: str, run_id: int) -> list[dict[str, Any]]:
+        """List jobs (and failing steps) for a specific GitHub Actions workflow run."""
+        clean_repo = _validate_repo(repo)
+        num = _validate_pr_number(run_id)
+        data = self._request(
+            "GET",
+            f"/repos/{clean_repo}/actions/runs/{num}/jobs",
+            params={"per_page": 50},
+        )
+        jobs = data.get("jobs") if isinstance(data, dict) else None
+        if not isinstance(jobs, list):
+            return []
+        return [item for item in jobs if isinstance(item, dict)]
+
+    def dispatch_workflow(
+        self,
+        repo: str,
+        workflow_id: str,
+        *,
+        ref: str = "main",
+        inputs: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Trigger a GitHub Actions `workflow_dispatch` event on an allow-listed `.yml`/`.yaml` file."""
+        clean_repo = _validate_repo(repo)
+        clean_wf = str(workflow_id or "").strip()
+        if not _WORKFLOW_ID_RE.match(clean_wf) or ".." in clean_wf:
+            raise ValueError(f"Invalid workflow filename: {workflow_id!r}")
+        clean_ref = _validate_ref(ref)
+        payload: dict[str, Any] = {"ref": clean_ref}
+        if inputs:
+            payload["inputs"] = {str(k)[:64]: str(v)[:500] for k, v in list(inputs.items())[:10]}
+        self._request(
+            "POST",
+            f"/repos/{clean_repo}/actions/workflows/{quote(clean_wf, safe='')}/dispatches",
+            json_body=payload,
+        )
+        return {"dispatched": True, "repo": clean_repo, "workflow": clean_wf, "ref": clean_ref}
+
     def _download_tarball(self, repo: str, ref: str) -> bytes:
         """Download a repository tarball, following redirects strictly to `https://` URLs."""
         current_url = f"{self._base_url}/repos/{repo}/tarball/{quote(ref, safe='/')}"
@@ -732,6 +833,7 @@ class GitHubClient:
         *,
         patched_files: dict[str, str] | None = None,
         timeout: int = 60,
+        check_commands: list[str] | None = None,
     ) -> dict[str, Any]:
         """Download a snapshot tarball, apply optional patches, and run pytest in a sanitized env."""
         clean_repo = _validate_repo(repo)
@@ -779,12 +881,56 @@ class GitHubClient:
                 }
 
         rc = int(completed.returncode)
-        return {
-            "passed": rc == 0,
-            "no_tests": rc == 5,
+        extra_checks: dict[str, Any] = {}
+        lint_ok = True
+        requested_cmds = [c for c in (check_commands or []) if c in {"pytest", "ruff"}]
+        if "ruff" in requested_cmds:
+            import shutil as _shutil
+
+            ruff_bin = _shutil.which("ruff")
+            if ruff_bin:
+                # Re-run ruff inside a fresh extraction only if tests weren't skipped by timeout.
+                with tempfile.TemporaryDirectory(prefix="agentops-ruff-") as rtmp:
+                    rroot = Path(rtmp) / "snapshot"
+                    rroot.mkdir(parents=True, exist_ok=True)
+                    rdir = self._safe_extract_tarball(tar_bytes, rroot)
+                    for rel_path, content in (patched_files or {}).items():
+                        clean_rel = _validate_repo_path(rel_path)
+                        target = resolve_within(rdir, clean_rel)
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(content, encoding="utf-8")
+                    try:
+                        rproc = subprocess.run(
+                            [ruff_bin, "check", "."],
+                            shell=False,
+                            timeout=min(30, timeout),
+                            cwd=rdir,
+                            env=sanitized_env,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        lint_ok = rproc.returncode == 0
+                        extra_checks["ruff"] = {
+                            "passed": lint_ok,
+                            "returncode": int(rproc.returncode),
+                            "stdout": rproc.stdout[-4000:],
+                        }
+                    except subprocess.TimeoutExpired:
+                        lint_ok = False
+                        extra_checks["ruff"] = {"passed": False, "returncode": -1, "stderr": "ruff timed out"}
+            else:
+                extra_checks["ruff"] = {"skipped": True, "reason": "ruff not installed in snapshot runtime"}
+
+        result: dict[str, Any] = {
+            "passed": (rc == 0) and lint_ok,
+            "no_tests": (rc == 5) and lint_ok,
             "returncode": rc,
-            "command": "pytest -q",
+            "command": "pytest -q" + (" && ruff check ." if "ruff" in requested_cmds else ""),
             "stdout": completed.stdout[-8000:],
             "stderr": completed.stderr[-8000:],
             "demo": False,
         }
+        if extra_checks:
+            result["extra_checks"] = extra_checks
+        return result

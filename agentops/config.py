@@ -14,13 +14,17 @@ import yaml
 from agentops.schemas import (
     BotDefinition,
     EnvironmentProfile,
+    FleetManifest,
+    FleetTarget,
     ModelsCatalog,
     ModelTierConfig,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SAFE_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
+BUCKET_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]\Z")
 DEFAULT_ALLOWED_SCRAPER_HOSTS = ["books.toscrape.com", "quotes.toscrape.com", "example.com"]
+DEFAULT_ALLOWED_WEBHOOK_HOSTS = ["hooks.slack.com", "discord.com", "discordapp.com"]
 DEFAULT_ALLOWED_ORIGINS = [
     "http://127.0.0.1:8000",
     "http://localhost:8000",
@@ -146,6 +150,15 @@ class AppSettings:
     allowed_oidc_emails: list[str] = field(default_factory=list)
     trust_cloudrun_iam: bool = False
     trace_to_cloud: bool = False
+    state_bucket: str | None = None
+    allowed_webhook_hosts: list[str] = field(
+        default_factory=lambda: list(DEFAULT_ALLOWED_WEBHOOK_HOSTS)
+    )
+    notify_webhook_url: str | None = field(default=None, repr=False)
+    role_map: dict[str, list[str]] = field(default_factory=dict)
+    scheduler_project: str | None = None
+    scheduler_location: str = "us-central1"
+    scheduler_invoker_sa: str | None = None
 
     def __post_init__(self) -> None:
         self.gcp_project = _optional_str(self.gcp_project)
@@ -181,6 +194,22 @@ class AppSettings:
                 raise ValueError("Wildcard '*' is not allowed in allowed_scraper_hosts")
             cleaned_hosts.append(normalized)
         self.allowed_scraper_hosts = cleaned_hosts
+        self.state_bucket = _optional_str(self.state_bucket)
+        if self.state_bucket and not BUCKET_NAME_RE.match(self.state_bucket):
+            raise ValueError("Invalid AGENTOPS_STATE_BUCKET name")
+        self.notify_webhook_url = _optional_str(self.notify_webhook_url)
+        self.scheduler_project = _optional_str(self.scheduler_project)
+        self.scheduler_location = _optional_str(self.scheduler_location) or "us-central1"
+        self.scheduler_invoker_sa = _optional_str(self.scheduler_invoker_sa)
+        cleaned_wh: list[str] = []
+        for host in self.allowed_webhook_hosts:
+            norm = host.strip().lower().rstrip(".")
+            if not norm:
+                continue
+            if "*" in norm or "/" in norm or "\\" in norm or any(ch.isspace() for ch in norm):
+                raise ValueError("Invalid or wildcard host in allowed_webhook_hosts")
+            cleaned_wh.append(norm)
+        self.allowed_webhook_hosts = cleaned_wh
 
 
 def get_settings() -> AppSettings:
@@ -225,7 +254,64 @@ def get_settings() -> AppSettings:
         ],
         trust_cloudrun_iam=_parse_bool(os.environ.get("AGENTOPS_TRUST_CLOUDRUN_IAM"), default=False),
         trace_to_cloud=_parse_bool(os.environ.get("AGENTOPS_TRACE_TO_CLOUD"), default=False),
+        state_bucket=_optional_str(os.environ.get("AGENTOPS_STATE_BUCKET")),
+        allowed_webhook_hosts=_parse_allowed_webhook_hosts(
+            os.environ.get("AGENTOPS_ALLOWED_WEBHOOK_HOSTS")
+        ),
+        notify_webhook_url=_optional_str(os.environ.get("AGENTOPS_NOTIFY_WEBHOOK_URL")),
+        role_map=_parse_role_map(os.environ.get("AGENTOPS_ROLE_MAP")),
+        scheduler_project=_optional_str(os.environ.get("AGENTOPS_SCHEDULER_PROJECT"))
+        or _optional_str(os.environ.get("GOOGLE_CLOUD_PROJECT")),
+        scheduler_location=_optional_str(os.environ.get("AGENTOPS_SCHEDULER_LOCATION")) or "us-central1",
+        scheduler_invoker_sa=_optional_str(os.environ.get("AGENTOPS_SCHEDULER_INVOKER_SA")),
     )
+
+
+def _parse_allowed_webhook_hosts(value: str | None) -> list[str]:
+    if value is None or not value.strip():
+        return list(DEFAULT_ALLOWED_WEBHOOK_HOSTS)
+    hosts = [item.strip().lower().rstrip(".") for item in value.split(",") if item.strip()]
+    for host in hosts:
+        if "*" in host or any(ch.isspace() for ch in host) or "/" in host or "\\" in host:
+            raise ValueError("Invalid or wildcard host in AGENTOPS_ALLOWED_WEBHOOK_HOSTS")
+    return hosts or list(DEFAULT_ALLOWED_WEBHOOK_HOSTS)
+
+
+def _parse_role_map(value: str | None) -> dict[str, list[str]]:
+    """Parse `email=role1|role2,other=ops` (or JSON object) into a normalized RBAC mapping."""
+    if not value or not value.strip():
+        return {}
+    raw = value.strip()
+    mapping: dict[str, list[str]] = {}
+    if raw.startswith("{"):
+        import json as _json
+
+        parsed = _json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("AGENTOPS_ROLE_MAP JSON must be an object")
+        for principal, roles in parsed.items():
+            key = str(principal).strip().lower()
+            if not key:
+                continue
+            if isinstance(roles, str):
+                role_list = [r.strip().lower() for r in re.split(r"[|,]", roles) if r.strip()]
+            elif isinstance(roles, list):
+                role_list = [str(r).strip().lower() for r in roles if str(r).strip()]
+            else:
+                raise ValueError("AGENTOPS_ROLE_MAP roles must be a list or string")
+            mapping[key] = sorted(set(role_list))
+        return mapping
+    for entry in raw.split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        principal, sep, roles_raw = item.partition("=")
+        if not sep or not principal.strip():
+            raise ValueError("Invalid entry in AGENTOPS_ROLE_MAP; expected email=role1|role2")
+        mapping[principal.strip().lower()] = sorted(
+            {r.strip().lower() for r in roles_raw.split("|") if r.strip()}
+        )
+    return mapping
 
 
 def _read_yaml_mapping(path: Path) -> dict[str, Any]:
@@ -286,6 +372,10 @@ def save_environment(env: EnvironmentProfile, root: Path | None = None) -> Path:
         allow_unicode=True,
     )
     path.write_text(serialized, encoding="utf-8")
+    if root is None and get_settings().state_bucket:
+        from agentops.state_store import sync_file_up
+
+        sync_file_up(path, f"environments/{safe_name}.yaml")
     return path
 
 
@@ -321,7 +411,7 @@ def save_bot(bot: BotDefinition, root: Path | None = None) -> Path:
     safe_name = validate_safe_name(validated.name, kind="bot")
     base = (root or REPO_ROOT).resolve()
     load_environment(validated.environment, root=base)
-    resolve_tier(validated.model_tier, root=base)
+    resolve_tier_and_model(validated.model_tier, validated.model_override, root=base)
     bots_dir = base / "bots"
     bots_dir.mkdir(parents=True, exist_ok=True)
     path = resolve_within(bots_dir, f"{safe_name}.yaml")
@@ -331,6 +421,10 @@ def save_bot(bot: BotDefinition, root: Path | None = None) -> Path:
         allow_unicode=True,
     )
     path.write_text(serialized, encoding="utf-8")
+    if root is None and get_settings().state_bucket:
+        from agentops.state_store import sync_file_up
+
+        sync_file_up(path, f"bots/{safe_name}.yaml")
     return path
 
 
@@ -342,6 +436,10 @@ def delete_bot(name: str, root: Path | None = None) -> None:
     if not path.is_file():
         raise FileNotFoundError(f"Bot configuration not found: {safe_name}")
     path.unlink()
+    if root is None and get_settings().state_bucket:
+        from agentops.state_store import delete_remote_file
+
+        delete_remote_file(f"bots/{safe_name}.yaml")
 
 
 def resolve_tier(
@@ -355,3 +453,63 @@ def resolve_tier(
         available = ", ".join(sorted(cat.tiers.keys()))
         raise ValueError(f"Unknown model tier {tier_name!r}; available: {available}")
     return tier_name, cat.tiers[tier_name]
+
+
+def resolve_tier_and_model(
+    tier_name: str,
+    model_override: str | None = None,
+    *,
+    catalog: ModelsCatalog | None = None,
+    root: Path | None = None,
+) -> tuple[str, ModelTierConfig]:
+    """Resolve a tier and optional model override strictly within the tier's approved models."""
+    resolved_name, tier_cfg = resolve_tier(tier_name, catalog=catalog, root=root)
+    clean_override = (model_override or "").strip() if isinstance(model_override, str) else ""
+    if not clean_override or clean_override == tier_cfg.model:
+        return resolved_name, tier_cfg
+    approved_models = {tier_cfg.model, *tier_cfg.alternatives}
+    if clean_override not in approved_models:
+        allowed = ", ".join(sorted(approved_models))
+        raise ValueError(
+            f"Model {clean_override!r} is not approved for tier {resolved_name!r}; allowed: {allowed}"
+        )
+    return resolved_name, tier_cfg.model_copy(update={"model": clean_override})
+
+
+def load_fleet_manifest(root: Path | None = None) -> FleetManifest:
+    """Load `fleets/scrapers.yaml` if present, otherwise return an empty `FleetManifest`."""
+    base = (root or REPO_ROOT).resolve()
+    path = resolve_within(base, "fleets/scrapers.yaml")
+    if not path.is_file():
+        return FleetManifest()
+    return FleetManifest.model_validate(_read_yaml_mapping(path))
+
+
+def list_fleet_targets(
+    *, enabled_only: bool = False, root: Path | None = None
+) -> list[FleetTarget]:
+    """Return configured scraper fleet targets from `fleets/scrapers.yaml`."""
+    manifest = load_fleet_manifest(root=root)
+    if enabled_only:
+        return [t for t in manifest.targets if t.enabled]
+    return list(manifest.targets)
+
+
+def save_fleet_manifest(manifest: FleetManifest, root: Path | None = None) -> Path:
+    """Validate and save `fleets/scrapers.yaml`."""
+    payload = manifest.model_dump() if isinstance(manifest, FleetManifest) else manifest
+    validated = FleetManifest.model_validate(payload)
+    base = (root or REPO_ROOT).resolve()
+    path = resolve_within(base, "fleets/scrapers.yaml")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = yaml.safe_dump(
+        validated.model_dump(mode="json", exclude_none=True),
+        sort_keys=False,
+        allow_unicode=True,
+    )
+    path.write_text(serialized, encoding="utf-8")
+    if root is None and get_settings().state_bucket:
+        from agentops.state_store import sync_file_up
+
+        sync_file_up(path, "fleets/scrapers.yaml")
+    return path

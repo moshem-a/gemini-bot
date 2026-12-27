@@ -15,7 +15,7 @@ from google.adk import Context, Workflow
 from google.adk.workflow import START, node
 
 from agentops.config import REPO_ROOT, load_environment, load_models_catalog
-from agentops.cost import CostTracker, log_json
+from agentops.cost import BudgetExceededError, CostTracker, log_json
 from agentops.github_client import GitHubAPIError, GitHubClient
 from agentops.runtime import execute_workflow, invoke_structured, make_run_receipt, utc_now_iso
 from agentops.schemas import (
@@ -29,7 +29,7 @@ from agentops.tools import get_pr_diff, run_local_checks
 
 MIN_ITERATIONS = 1
 MAX_ITERATIONS = 5
-_MAX_FLAGGED_FILES = 3
+_MAX_FLAGGED_FILES = 6
 
 REVIEWER_SYSTEM_PROMPT = """You are a senior code reviewer evaluating a pull request diff
 for correctness, reliability, security, and maintainability.
@@ -173,6 +173,7 @@ def build_pr_review_workflow(
     max_iterations: int = 3,
     reviewer_tier_override: str | None = None,
     developer_tier_override: str | None = None,
+    model_override: str | None = None,
     workspace_root: Path | None = None,
     post_review: bool = True,
     push_fixes: bool = True,
@@ -292,6 +293,7 @@ def build_pr_review_workflow(
             demo=demo,
             demo_factory=lambda: _demo_verdict(iteration),
             demo_tokens=(1600, 320, 1100),
+            model_override=model_override,
         )
         verdict_dict = verdict.model_dump()
         ctx.state["verdict"] = verdict_dict
@@ -336,6 +338,9 @@ def build_pr_review_workflow(
             ctx.route = "approved"
         elif iteration >= clamped_max:
             ctx.state["stop_reason"] = "max_reached"
+            ctx.route = "max_reached"
+        elif tracker.is_budget_exceeded() is not None:
+            ctx.state["stop_reason"] = "budget_exceeded"
             ctx.route = "max_reached"
         else:
             ctx.route = "revise"
@@ -486,6 +491,7 @@ def build_pr_review_workflow(
                 repo,
                 snapshot_ref,
                 patched_files=patched_map,
+                check_commands=list(env.check_commands),
             )
             if (checks.get("passed") or checks.get("no_tests")) and push_fixes and head_branch:
                 file_shas: dict[str, str] = dict(ctx.state.get("file_shas") or {})
@@ -616,6 +622,11 @@ async def run_pr_review(
     environment: str = "dev-python",
     demo: bool = False,
     max_iterations: int = 3,
+    reviewer_tier_override: str | None = None,
+    developer_tier_override: str | None = None,
+    model_override: str | None = None,
+    max_cost_usd: float | None = None,
+    max_tokens: int | None = None,
     diff_override: str | None = None,
     workspace_root: Path | None = None,
     post_review: bool = True,
@@ -635,7 +646,7 @@ async def run_pr_review(
     started_at = utc_now_iso()
     catalog = load_models_catalog(root=root)
     env = load_environment(environment, root=root)
-    tracker = CostTracker(catalog)
+    tracker = CostTracker(catalog, max_tokens=max_tokens, max_cost_usd=max_cost_usd)
     effective_workspace = (workspace_root or root or REPO_ROOT).resolve()
 
     workflow = build_pr_review_workflow(
@@ -643,6 +654,9 @@ async def run_pr_review(
         tracker,
         demo=demo,
         max_iterations=clamped_max,
+        reviewer_tier_override=reviewer_tier_override,
+        developer_tier_override=developer_tier_override,
+        model_override=model_override,
         workspace_root=effective_workspace,
         post_review=bool(post_review),
         push_fixes=bool(push_fixes),
@@ -674,7 +688,7 @@ async def run_pr_review(
         )
         err_msg = (
             f"{type(exc).__name__}: {str(exc)[:300]}"
-            if isinstance(exc, (GitHubAPIError, RuntimeError))
+            if isinstance(exc, (BudgetExceededError, GitHubAPIError, RuntimeError))
             else f"{type(exc).__name__}: workflow execution failed"
         )
         return make_run_receipt(

@@ -16,8 +16,13 @@ from typing import Any, Literal
 from google.adk import Context, Workflow
 from google.adk.workflow import START, node
 
-from agentops.config import load_environment, load_models_catalog
-from agentops.cost import CostTracker, log_json
+from agentops.config import (
+    get_settings,
+    list_fleet_targets,
+    load_environment,
+    load_models_catalog,
+)
+from agentops.cost import BudgetExceededError, CostTracker, log_json
 from agentops.github_client import GitHubAPIError, GitHubClient
 from agentops.runtime import execute_workflow, invoke_structured, make_run_receipt, utc_now_iso
 from agentops.schemas import EnvironmentProfile, RunReceipt, ScraperDiagnosis
@@ -83,6 +88,12 @@ def build_scraping_fleet_workflow(
     selector: str | None = None,
     target_file: str = _DEFAULT_TARGET_FILE,
     branch: str = "main",
+    open_issue_on_failure: bool = False,
+    deploy_workflow: str | None = None,
+    dev_verify_url: str | None = None,
+    tier_override: str | None = None,
+    model_override: str | None = None,
+    issue_number: int | None = None,
     resume_diagnosis: dict[str, Any] | None = None,
     github_client: Any = None,
 ) -> Workflow:
@@ -280,13 +291,35 @@ def build_scraping_fleet_workflow(
             prompt=prompt,
             system_instruction=DIAGNOSE_SYSTEM_PROMPT,
             schema=ScraperDiagnosis,
-            tier_name="coder",
+            tier_name=tier_override or "coder",
             tracker=tracker,
             demo=demo,
             demo_factory=lambda: _demo_diagnosis(scraper_name, status_code),
             demo_tokens=(1300, 290, 850),
+            model_override=model_override,
         )
         ctx.state["diagnosis"] = diagnosis.model_dump()
+
+        if open_issue_on_failure and not demo and clean_repo and issue_number is None:
+            client = _get_client()
+            try:
+                issue = await asyncio.to_thread(
+                    client.create_issue,
+                    clean_repo,
+                    title=f"[Scraper Bug] {scraper_name}: {diagnosis.root_cause[:72]}",
+                    body=(
+                        f"## Automated Scraper Failure: `{scraper_name}`\n\n"
+                        f"- **Target URL:** {clean_target_url or '(unset)'}\n"
+                        f"- **Selector:** `{clean_selector or '(unset)'}`\n"
+                        f"- **Root cause:** {diagnosis.root_cause}\n"
+                        f"- **Confidence:** {diagnosis.confidence:.0%}\n"
+                        f"- **Proposed fix:** {diagnosis.proposed_fix}\n"
+                    ),
+                )
+                ctx.state["issue_url"] = issue.get("html_url")
+                ctx.state["issue_number"] = issue.get("number")
+            except GitHubAPIError as exc:
+                ctx.state["issue_error"] = str(exc)
 
         if not demo and diagnosis.updated_file_content is not None:
             diff_target = (diagnosis.target_file or "").strip() or clean_target_file
@@ -383,6 +416,10 @@ def build_scraping_fleet_workflow(
                 target_url=clean_target_url,
                 updated_selector=diag.updated_selector,
                 run_id=run_id,
+                deploy_workflow=deploy_workflow,
+                dev_verify_url=dev_verify_url,
+                issue_number=ctx.state.get("issue_number") or issue_number,
+                check_commands=list(env.check_commands),
             )
 
         ctx.state["verification"] = verification.model_dump()
@@ -440,6 +477,14 @@ async def run_scraping_fleet(
     selector: str | None = None,
     target_file: str = _DEFAULT_TARGET_FILE,
     branch: str = "main",
+    open_issue_on_failure: bool = False,
+    deploy_workflow: str | None = None,
+    dev_verify_url: str | None = None,
+    tier_override: str | None = None,
+    model_override: str | None = None,
+    max_cost_usd: float | None = None,
+    max_tokens: int | None = None,
+    issue_number: int | None = None,
     resume_diagnosis: dict[str, Any] | None = None,
     github_client: Any = None,
     root: Path | None = None,
@@ -464,7 +509,7 @@ async def run_scraping_fleet(
     run_id = uuid.uuid4().hex[:12]
     catalog = load_models_catalog(root=root)
     env = load_environment(environment, root=root)
-    tracker = CostTracker(catalog)
+    tracker = CostTracker(catalog, max_tokens=max_tokens, max_cost_usd=max_cost_usd)
 
     workflow = build_scraping_fleet_workflow(
         env,
@@ -477,6 +522,12 @@ async def run_scraping_fleet(
         selector=clean_selector,
         target_file=clean_target_file,
         branch=clean_branch,
+        open_issue_on_failure=bool(open_issue_on_failure),
+        deploy_workflow=deploy_workflow,
+        dev_verify_url=dev_verify_url,
+        tier_override=tier_override,
+        model_override=model_override,
+        issue_number=issue_number,
         resume_diagnosis=resume_diagnosis,
         github_client=github_client,
     )
@@ -504,7 +555,7 @@ async def run_scraping_fleet(
         )
         err_msg = (
             f"{type(exc).__name__}: {str(exc)[:300]}"
-            if isinstance(exc, (GitHubAPIError, RuntimeError))
+            if isinstance(exc, (BudgetExceededError, GitHubAPIError, RuntimeError))
             else f"{type(exc).__name__}: workflow execution failed"
         )
         return make_run_receipt(
@@ -535,6 +586,11 @@ async def run_scraping_fleet(
         "selector": clean_selector,
         "target_file": clean_target_file,
         "branch": clean_branch,
+        "deploy_workflow": deploy_workflow,
+        "dev_verify_url": dev_verify_url,
+        "issue_url": final_state.get("issue_url"),
+        "issue_number": final_state.get("issue_number") or issue_number,
+        "issue_error": final_state.get("issue_error"),
         "stop_reason": final_state.get("stop_reason") or status,
         "requires_hitl": bool(final_state.get("requires_hitl", False)),
         "approved": bool(approved),
@@ -556,6 +612,84 @@ async def run_scraping_fleet(
         output=output,
         iterations=1,
         hitl_pending_action=str(hitl_pending_action) if hitl_pending_action else None,
+        run_id=run_id,
+        persist=persist,
+    )
+
+
+async def run_scraping_fleet_batch(
+    *,
+    target_names: list[str] | None = None,
+    only_enabled: bool = True,
+    approved: bool = False,
+    demo: bool = False,
+    max_concurrency: int = 4,
+    root: Path | None = None,
+    persist: bool = True,
+) -> RunReceipt:
+    """Run all configured scraper targets from `fleets/scrapers.yaml` concurrently (bounded)."""
+    started_at = utc_now_iso()
+    run_id = uuid.uuid4().hex[:12]
+    catalog = load_models_catalog(root=root)
+    tracker = CostTracker(catalog)
+    cfg = get_settings()
+    targets = list_fleet_targets(enabled_only=only_enabled, root=root)
+    if target_names:
+        wanted = {str(n).strip() for n in target_names if str(n).strip()}
+        targets = [t for t in targets if t.name in wanted]
+
+    sem = asyncio.Semaphore(max(1, min(8, int(max_concurrency))))
+
+    async def _run_one(target: Any) -> dict[str, Any]:
+        async with sem:
+            rec = await run_scraping_fleet(
+                scraper_name=target.name,
+                environment=target.environment,
+                demo=demo,
+                approved=bool(approved),
+                simulate_failure=False if (demo and target.name.endswith("healthy")) else True,
+                repo=target.repo or cfg.default_repo,
+                target_url=target.target_url,
+                selector=target.selector,
+                target_file=target.target_file,
+                branch=target.branch,
+                open_issue_on_failure=bool(target.open_issue_on_failure),
+                deploy_workflow=target.deploy_workflow,
+                dev_verify_url=target.dev_verify_url,
+                root=root,
+                persist=persist,
+            )
+            for step_rec in rec.steps:
+                tracker.records.append(step_rec)
+            out = rec.output if isinstance(rec.output, dict) else {}
+            return {
+                "scraper": target.name,
+                "run_id": rec.run_id,
+                "status": rec.status,
+                "stop_reason": out.get("stop_reason"),
+                "issue_url": out.get("issue_url"),
+                "pr_url": out.get("pr_url"),
+                "cost_usd": rec.total_cost_usd,
+                "error": rec.error,
+            }
+
+    results = await asyncio.gather(*(_run_one(t) for t in targets)) if targets else []
+    counts = {
+        "total": len(results),
+        "healthy": sum(1 for r in results if r.get("stop_reason") == "healthy"),
+        "awaiting_approval": sum(1 for r in results if r.get("status") == "awaiting_approval"),
+        "completed": sum(1 for r in results if r.get("status") == "completed"),
+        "failed": sum(1 for r in results if r.get("status") == "failed"),
+    }
+    return make_run_receipt(
+        workflow_name="scraping_fleet_batch",
+        env_name="dev-scraper",
+        mode="demo" if demo else "live",
+        status="failed" if counts["failed"] > 0 and counts["completed"] == 0 and counts["awaiting_approval"] == 0 else "completed",
+        started_at=started_at,
+        tracker=tracker,
+        output={"counts": counts, "results": results},
+        iterations=max(1, len(results)),
         run_id=run_id,
         persist=persist,
     )

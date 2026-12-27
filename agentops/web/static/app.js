@@ -5,10 +5,15 @@
   const DEFAULT_SCRAPER_URL = "https://books.toscrape.com/";
   const ALLOWED_BUILDER_TOOLS = new Set([
     "list_prs",
+    "list_issues",
+    "list_workflow_runs",
     "get_repo_tree",
     "read_repo_file",
     "fetch_url",
     "open_issue",
+    "open_pr",
+    "comment_pr",
+    "trigger_workflow",
   ]);
   const ENTITY_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
   const SECRET_KEY_RE = /^[A-Z][A-Z0-9_]{0,127}$/;
@@ -1761,7 +1766,7 @@
       state.runs = [];
       state.costReport = null;
       stopRunTimer();
-      for (const id of ["pr-repo", "sc-repo", "arch-repo", "gen-repo", "bot-repo", "sc-url"]) {
+      for (const id of ["pr-repo", "sc-repo", "arch-repo", "ci-repo", "gen-repo", "bot-repo", "sc-url"]) {
         const input = byId(id);
         if (input) {
           delete input.dataset.dirty;
@@ -1860,6 +1865,7 @@
             repo,
             pr_number: prNumber,
             max_iterations: Number.isInteger(maxIter) ? Math.min(5, Math.max(1, maxIter)) : 3,
+            reviewer_tier: (byId("pr-reviewer-tier") && byId("pr-reviewer-tier").value) || null,
             post_review: byId("pr-post-review").checked,
             push_fixes: byId("pr-push-fixes").checked,
           },
@@ -1892,6 +1898,11 @@
       if (targetFile) {
         payload.target_file = targetFile;
       }
+      const deployWf = byId("sc-deploy-wf") ? byId("sc-deploy-wf").value.trim() : "";
+      if (deployWf) {
+        payload.deploy_workflow = deployWf;
+      }
+      payload.open_issue_on_failure = Boolean(byId("sc-open-issue") && byId("sc-open-issue").checked);
       const btn = event.submitter || event.target.querySelector('button[type="submit"]');
       await executeLiveRun(
         `Scraping Fleet — ${scraperName}`,
@@ -1926,10 +1937,12 @@
         component_name: componentName,
         requirements,
         open_pr: openPr,
+        refine_passes: Number.parseInt((byId("arch-refine") && byId("arch-refine").value) || "1", 10) || 1,
       };
       if (repo) {
         payload.repo = repo;
       }
+      const archModel = byId("arch-model-override") ? byId("arch-model-override").value.trim() : "";
       const btn = event.submitter || event.target.querySelector('button[type="submit"]');
       await executeLiveRun(
         `Architect — ${componentName}`,
@@ -1940,11 +1953,73 @@
           approved: false,
           bot_name: null,
           model_tier_override: null,
+          model_override: archModel || null,
           payload,
         },
         btn,
       );
     });
+
+    const fleetBtn = byId("btn-run-fleet-batch");
+    if (fleetBtn) {
+      fleetBtn.addEventListener("click", async () => {
+        await executeLiveRun(
+          "Scraping Fleet Batch",
+          {
+            workflow: "scraping_fleet_batch",
+            environment: "dev-scraper",
+            demo: false,
+            approved: false,
+            payload: { only_enabled: true },
+          },
+          fleetBtn,
+        );
+      });
+    }
+
+    const ciForm = byId("form-ci-triage");
+    if (ciForm) {
+      ciForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const repo = byId("ci-repo").value.trim() || state.defaultRepo;
+        const branch = byId("ci-branch").value.trim() || "main";
+        const logExcerpt = byId("ci-log").value.trim();
+        const btn = event.submitter || event.target.querySelector('button[type="submit"]');
+        await executeLiveRun(
+          `CI/CD Triage — ${repo}`,
+          {
+            workflow: "ci_triage",
+            environment: "dev-ci",
+            demo: false,
+            approved: false,
+            payload: {
+              repo,
+              branch,
+              log_excerpt: logExcerpt || null,
+              open_issue: byId("ci-open-issue").checked,
+              open_pr: byId("ci-open-pr").checked,
+            },
+          },
+          btn,
+        );
+      });
+    }
+
+    const syncBtn = byId("btn-sync-schedules-preview");
+    if (syncBtn) {
+      syncBtn.addEventListener("click", async () => {
+        syncBtn.disabled = true;
+        try {
+          const res = await apiPost("/api/v1/schedules/sync", { apply: false });
+          const count = (res && res.count) || 0;
+          setBanner("scheduler-sync-result", `מוכנים לסנכרון ${count} תזמוני Cloud Scheduler (הרץ עם CLI: agentops sync-schedules --apply).`);
+        } catch (err) {
+          setBanner("scheduler-sync-result", err.message);
+        } finally {
+          syncBtn.disabled = false;
+        }
+      });
+    }
 
     byId("btn-reload-bots").addEventListener("click", () => loadBots());
     byId("btn-clear-result").addEventListener("click", () => {
@@ -1971,6 +2046,13 @@
     byId("bot-cron").value = bot.schedule_cron || "";
     byId("bot-hitl").checked = Boolean(bot.hitl_required);
     byId("bot-instruction").value = bot.instruction || "";
+    if (byId("bot-memory-mode")) byId("bot-memory-mode").value = bot.memory_mode || "none";
+    if (byId("bot-selector")) byId("bot-selector").value = bot.selector || "";
+    if (byId("bot-notify-env")) byId("bot-notify-env").value = bot.notify_webhook_env || "";
+    if (byId("bot-inst-repo")) byId("bot-inst-repo").value = bot.instruction_repo || "";
+    if (byId("bot-inst-path")) byId("bot-inst-path").value = bot.instruction_path || "";
+    if (byId("bot-mem-repo")) byId("bot-mem-repo").value = bot.memory_repo || "";
+    if (byId("bot-mem-path")) byId("bot-mem-path").value = bot.memory_path || "";
 
     const selectedTools = new Set(Array.isArray(bot.tools) ? bot.tools : []);
     document.querySelectorAll('#form-bot-save input[name="tools"]').forEach((box) => {
@@ -1979,11 +2061,16 @@
   }
 
   function bindBuilderForms() {
-    byId("bot-tool-open-issue").addEventListener("change", (event) => {
-      if (event.target.checked) {
-        byId("bot-hitl").checked = true;
+    for (const toolId of ["bot-tool-open-issue", "bot-tool-open-pr", "bot-tool-comment-pr"]) {
+      const box = byId(toolId);
+      if (box) {
+        box.addEventListener("change", (event) => {
+          if (event.target.checked) {
+            byId("bot-hitl").checked = true;
+          }
+        });
       }
-    });
+    }
 
     byId("form-bot-generate").addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -2038,8 +2125,8 @@
         setBanner("bot-save-error", "שם הבוט חייב להיות באותיות אנגליות קטנות, ספרות, מקף או קו תחתון (ללא רווחים).");
         return;
       }
-      if (!description || !instruction) {
-        setBanner("bot-save-error", "יש למלא תיאור והנחיית מערכת.");
+      if (!description || (!instruction && !(byId("bot-inst-repo") && byId("bot-inst-repo").value.trim() && byId("bot-inst-path") && byId("bot-inst-path").value.trim()))) {
+        setBanner("bot-save-error", "יש למלא תיאור והנחיית מערכת (או ריפו + נתיב הוראות חייל).");
         return;
       }
 
@@ -2058,6 +2145,13 @@
         tools,
         hitl_required: byId("bot-hitl").checked,
         instruction,
+        memory_mode: (byId("bot-memory-mode") && byId("bot-memory-mode").value) || "none",
+        selector: (byId("bot-selector") && byId("bot-selector").value.trim()) || null,
+        notify_webhook_env: (byId("bot-notify-env") && byId("bot-notify-env").value.trim()) || null,
+        instruction_repo: (byId("bot-inst-repo") && byId("bot-inst-repo").value.trim()) || null,
+        instruction_path: (byId("bot-inst-path") && byId("bot-inst-path").value.trim()) || null,
+        memory_repo: (byId("bot-mem-repo") && byId("bot-mem-repo").value.trim()) || null,
+        memory_path: (byId("bot-mem-path") && byId("bot-mem-path").value.trim()) || null,
         output_dir: "outputs",
       };
 
@@ -2079,7 +2173,7 @@
       }
     });
 
-    for (const id of ["pr-repo", "sc-repo", "arch-repo", "gen-repo", "bot-repo", "sc-url"]) {
+    for (const id of ["pr-repo", "sc-repo", "arch-repo", "ci-repo", "gen-repo", "bot-repo", "sc-url"]) {
       const input = byId(id);
       if (input) {
         input.addEventListener("input", () => {

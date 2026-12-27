@@ -36,7 +36,8 @@ tiers:
       input_per_1m: 1.50
       output_per_1m: 7.50
       cached_input_per_1m: 0.075
-    alternatives: []
+    alternatives:
+      - gemini-4-argon
 
   architect:
     model: gemini-4-argon

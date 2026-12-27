@@ -20,6 +20,9 @@ PIP_PACKAGE_RE = re.compile(
 SYSTEM_PACKAGE_RE = re.compile(r"\A[a-z0-9][a-z0-9.+-]{0,100}\Z")
 ENV_VAR_KEY_RE = re.compile(r"\A[A-Z][A-Z0-9_]{0,127}\Z")
 SECRET_REF_RE = re.compile(r"\A[^\s\x00;|&$`(){}<>\\\"']{1,512}\Z")
+WORKFLOW_FILE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.ya?ml\Z")
+GIT_REF_RE = re.compile(r"\A[A-Za-z0-9._/-]{1,128}\Z")
+MODEL_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
 CPU_SPEC_RE = re.compile(r"\A[0-9]+(?:\.[0-9]+|m)?\Z")
 MEMORY_SPEC_RE = re.compile(r"\A[0-9]+(?:Mi|Gi|M|G)\Z")
 
@@ -89,14 +92,64 @@ def _validate_optional_http_url(value: str | None) -> str | None:
     return stripped
 
 
+def _validate_optional_repo_path(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if stripped.startswith("/") or "\\" in stripped or "\x00" in stripped:
+        raise ValueError(f"Invalid repository path: {value!r}")
+    for part in stripped.split("/"):
+        if not part or part in {".", ".."} or _is_sensitive_filename(part):
+            raise ValueError(f"Invalid or sensitive repository path: {value!r}")
+    return stripped
+
+
+def _validate_optional_ref(value: str | None, default: str = "main") -> str:
+    if value is None or not value.strip():
+        return default
+    clean = value.strip()
+    if not GIT_REF_RE.match(clean) or ".." in clean or clean.startswith("/") or clean.endswith("/") or "//" in clean:
+        raise ValueError(f"Invalid git ref: {value!r}")
+    return clean
+
+
+def _validate_optional_workflow_file(value: str | None) -> str | None:
+    if value is None:
+        return None
+    clean = value.strip()
+    if not clean:
+        return None
+    if not WORKFLOW_FILE_RE.match(clean) or ".." in clean:
+        raise ValueError(f"Invalid GitHub Actions workflow filename: {value!r}")
+    return clean
+
+
+def _validate_optional_model_id(value: str | None) -> str | None:
+    if value is None:
+        return None
+    clean = value.strip()
+    if not clean:
+        return None
+    if not MODEL_ID_RE.match(clean) or ".." in clean:
+        raise ValueError(f"Invalid model_override identifier: {value!r}")
+    return clean
+
+
 BotToolName = Literal[
     "list_prs",
+    "list_issues",
+    "list_workflow_runs",
     "get_repo_tree",
     "read_repo_file",
     "fetch_url",
     "open_issue",
     "open_pr",
+    "comment_pr",
+    "trigger_workflow",
 ]
+MUTATING_BOT_TOOLS = frozenset({"open_issue", "open_pr", "comment_pr", "trigger_workflow"})
 
 
 class _StrictModel(BaseModel):
@@ -169,6 +222,7 @@ class EnvironmentProfile(_StrictModel):
     secrets: dict[str, str] = Field(default_factory=dict)
     mcp_servers: list[McpServerRef] = Field(default_factory=list)
     model_tier_default: str = "fast"
+    check_commands: list[Literal["pytest", "ruff"]] = Field(default_factory=lambda: ["pytest"])
     permissions: EnvironmentPermissions
     cpu: str = "1"
     memory: str = "1Gi"
@@ -229,14 +283,29 @@ class BotDefinition(_StrictModel):
 
     name: str
     description: str
-    environment: str
+    environment: str = "lightweight"
     model_tier: str = "fast"
+    model_override: str | None = None
     schedule_cron: str | None = None
-    instruction: str = Field(min_length=1)
+    instruction: str = Field(default="", max_length=16_000)
+    instruction_repo: str | None = None
+    instruction_path: str | None = None
+    instruction_ref: str = "main"
+    memory_repo: str | None = None
+    memory_path: str | None = None
+    memory_branch: str = "main"
+    memory_mode: Literal["none", "read", "append", "pr"] = "none"
     output_dir: str = "outputs"
     hitl_required: bool = False
     repo: str | None = None
     target_url: str | None = None
+    selector: str | None = None
+    deploy_workflow: str | None = None
+    notify_webhook_env: str | None = None
+    on_failure_workflow: Literal["none", "scraping_fleet", "architect", "pr_review", "ci_triage"] = "none"
+    on_failure_bot: str | None = None
+    max_cost_usd: float | None = Field(default=None, gt=0, le=100.0)
+    max_tokens: int | None = Field(default=None, ge=100, le=10_000_000)
     tools: list[BotToolName] = Field(default_factory=list)
 
     @field_validator("name", "environment")
@@ -246,6 +315,16 @@ class BotDefinition(_StrictModel):
             raise ValueError(f"Invalid identifier: {value!r}")
         return value
 
+    @field_validator("on_failure_bot")
+    @classmethod
+    def _check_on_failure_bot(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        clean = value.strip()
+        if not ENTITY_NAME_RE.match(clean):
+            raise ValueError(f"Invalid on_failure_bot: {value!r}")
+        return clean
+
     @field_validator("schedule_cron")
     @classmethod
     def _check_schedule_cron(cls, value: str | None) -> str | None:
@@ -254,10 +333,45 @@ class BotDefinition(_StrictModel):
         stripped = value.strip()
         return stripped if stripped else None
 
-    @field_validator("repo")
+    @field_validator("repo", "instruction_repo", "memory_repo")
     @classmethod
     def _check_repo(cls, value: str | None) -> str | None:
         return _validate_optional_repo(value)
+
+    @field_validator("instruction_path", "memory_path")
+    @classmethod
+    def _check_repo_path(cls, value: str | None) -> str | None:
+        return _validate_optional_repo_path(value)
+
+    @field_validator("instruction_ref", "memory_branch")
+    @classmethod
+    def _check_ref(cls, value: str) -> str:
+        return _validate_optional_ref(value)
+
+    @field_validator("deploy_workflow")
+    @classmethod
+    def _check_deploy_workflow(cls, value: str | None) -> str | None:
+        return _validate_optional_workflow_file(value)
+
+    @field_validator("notify_webhook_env")
+    @classmethod
+    def _check_notify_webhook_env(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        return validate_secret_key(value.strip())
+
+    @field_validator("model_override")
+    @classmethod
+    def _check_model_override(cls, value: str | None) -> str | None:
+        return _validate_optional_model_id(value)
+
+    @field_validator("selector")
+    @classmethod
+    def _check_selector(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        clean = value.strip()
+        return clean[:256] if clean else None
 
     @field_validator("target_url")
     @classmethod
@@ -270,6 +384,12 @@ class BotDefinition(_StrictModel):
         if not value or "\x00" in value or "\\" in value or value.startswith("/") or ".." in value.split("/"):
             raise ValueError(f"Invalid output_dir: {value!r}")
         return value
+
+    def model_post_init(self, __context: Any) -> None:
+        has_inline = bool(self.instruction and self.instruction.strip())
+        has_remote = bool(self.instruction_repo and self.instruction_path)
+        if not has_inline and not has_remote:
+            raise ValueError("BotDefinition requires either inline `instruction` or `instruction_repo` + `instruction_path`")
 
 
 class TokenUsageRecord(_StrictModel):
@@ -383,6 +503,106 @@ class ScraperVerification(_StrictModel):
     details: str
     pr_url: str | None = None
     deployed_env: str | None = None
+    issue_url: str | None = None
+    deploy_triggered: bool = False
+    deploy_workflow: str | None = None
+
+
+class BotProposedChange(_StrictModel):
+    """Structured PR proposal emitted by a declarative bot with the `open_pr` tool."""
+
+    summary: str
+    pr_title: str = Field(min_length=1, max_length=160)
+    pr_body: str = Field(min_length=1, max_length=12_000)
+    files: list[FileUpdate] = Field(default_factory=list)
+
+
+class CIDiagnosis(_StrictModel):
+    """Structured root-cause diagnosis produced by the CI/CD triage workflow."""
+
+    summary: str
+    workflow_name: str
+    failing_job: str = ""
+    root_cause: str
+    category: Literal[
+        "test_failure",
+        "lint_or_type",
+        "dependency",
+        "infra_or_config",
+        "security",
+        "unknown",
+    ] = "unknown"
+    confidence: float = Field(ge=0.0, le=1.0)
+    proposed_fix: str
+    target_files: list[str] = Field(default_factory=list)
+    updated_files: list[FileUpdate] = Field(default_factory=list)
+
+
+class FleetTarget(_StrictModel):
+    """Declarative scraper target inside `fleets/scrapers.yaml`."""
+
+    name: str
+    repo: str | None = None
+    branch: str = "main"
+    environment: str = "dev-scraper"
+    target_url: str
+    selector: str | None = None
+    target_file: str = "scrapers/catalog_scraper.py"
+    deploy_workflow: str | None = None
+    dev_verify_url: str | None = None
+    open_issue_on_failure: bool = True
+    enabled: bool = True
+
+    @field_validator("name", "environment")
+    @classmethod
+    def _check_name(cls, value: str) -> str:
+        if not ENTITY_NAME_RE.match(value):
+            raise ValueError(f"Invalid fleet identifier: {value!r}")
+        return value
+
+    @field_validator("repo")
+    @classmethod
+    def _check_repo(cls, value: str | None) -> str | None:
+        return _validate_optional_repo(value)
+
+    @field_validator("branch")
+    @classmethod
+    def _check_branch(cls, value: str) -> str:
+        return _validate_optional_ref(value)
+
+    @field_validator("target_url")
+    @classmethod
+    def _check_target_url(cls, value: str) -> str:
+        validated = _validate_optional_http_url(value)
+        if not validated:
+            raise ValueError("target_url is required")
+        return validated
+
+    @field_validator("dev_verify_url")
+    @classmethod
+    def _check_dev_verify_url(cls, value: str | None) -> str | None:
+        return _validate_optional_http_url(value)
+
+    @field_validator("target_file")
+    @classmethod
+    def _check_target_file(cls, value: str) -> str:
+        validated = _validate_optional_repo_path(value)
+        if not validated:
+            raise ValueError("target_file is required")
+        return validated
+
+    @field_validator("deploy_workflow")
+    @classmethod
+    def _check_deploy_workflow(cls, value: str | None) -> str | None:
+        return _validate_optional_workflow_file(value)
+
+
+class FleetManifest(_StrictModel):
+    """Collection of scraper targets orchestrated as a fleet."""
+
+    version: str = "1"
+    schedule_cron: str | None = None
+    targets: list[FleetTarget] = Field(default_factory=list)
 
 
 class RunReceipt(_StrictModel):
@@ -410,13 +630,28 @@ class RunReceipt(_StrictModel):
 class RunRequest(_StrictModel):
     """API request payload for dispatching a workflow or declarative bot."""
 
-    workflow: Literal["architect", "pr_review", "scraping_fleet", "bot"]
+    workflow: Literal[
+        "architect",
+        "pr_review",
+        "scraping_fleet",
+        "scraping_fleet_batch",
+        "ci_triage",
+        "bot",
+    ]
     environment: str = "dev-python"
     demo: bool = False
     approved: bool = False
     payload: dict[str, Any] = Field(default_factory=dict)
     bot_name: str | None = None
     model_tier_override: str | None = None
+    model_override: str | None = None
+    max_cost_usd: float | None = Field(default=None, gt=0, le=100.0)
+    max_tokens: int | None = Field(default=None, ge=100, le=10_000_000)
+
+    @field_validator("model_override")
+    @classmethod
+    def _check_model_override(cls, value: str | None) -> str | None:
+        return _validate_optional_model_id(value)
 
 
 class BotGenerateRequest(_StrictModel):

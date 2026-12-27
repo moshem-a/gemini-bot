@@ -45,6 +45,7 @@ COPY --chown=appuser:appuser agentops ./agentops
 COPY --chown=appuser:appuser config ./config
 COPY --chown=appuser:appuser environments ./environments
 COPY --chown=appuser:appuser bots ./bots
+COPY --chown=appuser:appuser fleets ./fleets
 COPY --chown=appuser:appuser infra/Dockerfile.env.tmpl ./infra/Dockerfile.env.tmpl
 
 RUN mkdir -p /app/.agentops /app/outputs && chown -R appuser:appuser /app/.agentops /app/outputs

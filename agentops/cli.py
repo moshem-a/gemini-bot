@@ -19,6 +19,7 @@ from agentops.config import (
     get_settings,
     list_bots,
     list_environments,
+    list_fleet_targets,
     load_dotenv_if_enabled,
     load_environment,
     load_models_catalog,
@@ -41,9 +42,16 @@ from agentops.runtime import (
     run_declarative_bot,
     utc_now_iso,
 )
+from agentops.scheduler import sync_schedules
 from agentops.schemas import RunReceipt
 from agentops.tools import render_env_dockerfile
-from agentops.workflows import run_architect, run_pr_review, run_scraping_fleet
+from agentops.workflows import (
+    run_architect,
+    run_ci_triage,
+    run_pr_review,
+    run_scraping_fleet,
+    run_scraping_fleet_batch,
+)
 
 MAX_DIFF_BYTES = 262_144  # 256 KiB
 _SECRET_REF_RE = re.compile(
@@ -500,6 +508,8 @@ def _cmd_run_architect(args: argparse.Namespace) -> int:
             requirements=args.requirements,
             environment=args.env,
             demo=demo,
+            model_override=args.model,
+            refine_passes=args.refine_passes,
             write_adr=bool(args.write_adr),
             repo=repo,
             branch=branch,
@@ -527,6 +537,9 @@ def _cmd_run_pr_review(args: argparse.Namespace) -> int:
             pr_number=args.pr,
             environment=args.env,
             max_iterations=args.max_iterations,
+            reviewer_tier_override=args.reviewer_tier,
+            model_override=args.model,
+            max_cost_usd=args.max_cost_usd,
             diff_override=diff_override,
             demo=demo,
             post_review=not bool(args.no_post_review),
@@ -555,9 +568,66 @@ def _cmd_run_scraping_fleet(args: argparse.Namespace) -> int:
             selector=args.selector,
             target_file=args.target_file,
             branch=branch,
+            open_issue_on_failure=bool(args.open_issue),
+            deploy_workflow=args.deploy_workflow,
+            dev_verify_url=args.dev_verify_url,
         )
     )
     return _print_receipt(receipt, as_json=args.as_json)
+
+
+def _cmd_run_fleet(args: argparse.Namespace) -> int:
+    cfg = get_settings()
+    names = [n.strip() for n in args.targets.split(",") if n.strip()] if args.targets else None
+    receipt = asyncio.run(
+        run_scraping_fleet_batch(
+            target_names=names,
+            approved=bool(args.approve),
+            demo=bool(args.demo or cfg.default_demo),
+        )
+    )
+    return _print_receipt(receipt, as_json=args.as_json)
+
+
+def _cmd_run_ci_triage(args: argparse.Namespace) -> int:
+    cfg = get_settings()
+    repo = _validate_repo(args.repo) if args.repo else None
+    receipt = asyncio.run(
+        run_ci_triage(
+            repo=repo,
+            branch=_validate_branch(args.branch),
+            environment=args.env,
+            workflow_run_id=args.run_id if args.run_id else None,
+            log_excerpt=args.log_excerpt,
+            open_issue=bool(args.open_issue),
+            open_pr=bool(args.open_pr),
+            approved=bool(args.approve),
+            demo=bool(args.demo or cfg.default_demo),
+        )
+    )
+    return _print_receipt(receipt, as_json=args.as_json)
+
+
+def _cmd_list_fleet(args: argparse.Namespace) -> int:
+    targets = list_fleet_targets()
+    if args.as_json:
+        _print_json({"targets": [t.model_dump() for t in targets]})
+        return 0
+    print(f"Fleet scraper targets ({len(targets)}):")
+    for t in targets:
+        print(f"  - {t.name} [{'enabled' if t.enabled else 'disabled'}]: {t.target_url} (selector={t.selector or '-'})")
+    return 0
+
+
+def _cmd_sync_schedules(args: argparse.Namespace) -> int:
+    res = sync_schedules(
+        apply=bool(args.apply),
+        service_url=args.service_url,
+        project=args.project,
+        location=args.location,
+    )
+    _print_json(res)
+    return 0
 
 
 def _cmd_run_bot(args: argparse.Namespace) -> int:
@@ -761,6 +831,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_bots.set_defaults(handler=_cmd_list_bots)
 
+    p_fleet_list = subparsers.add_parser(
+        "list-fleet", parents=[json_parent], help="List configured scraper fleet targets."
+    )
+    p_fleet_list.set_defaults(handler=_cmd_list_fleet)
+
+    p_sched = subparsers.add_parser(
+        "sync-schedules", parents=[json_parent], help="Preview or apply Cloud Scheduler jobs."
+    )
+    p_sched.add_argument("--apply", action="store_true", help="Create/update jobs via Cloud Scheduler API.")
+    p_sched.add_argument("--service-url", default=None)
+    p_sched.add_argument("--project", default=None)
+    p_sched.add_argument("--location", default=None)
+    p_sched.set_defaults(handler=_cmd_sync_schedules)
+
     p_models = subparsers.add_parser(
         "list-models", parents=[json_parent], help="List configured Gemini 4 tiers."
     )
@@ -814,6 +898,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_arch.add_argument(
         "--write-adr", action="store_true", help="Write ADR markdown artifact."
     )
+    p_arch.add_argument("--refine-passes", type=int, default=1, help="Self-critique passes (1-2).")
+    p_arch.add_argument("--model", default=None, help="Approved alternative model ID within the tier.")
     p_arch.set_defaults(handler=_cmd_run_architect)
 
     p_pr = run_sub.add_parser(
@@ -843,6 +929,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not push automated fix commits to the PR branch.",
     )
     p_pr.add_argument("--demo", action="store_true", help="Run in offline demo mode.")
+    p_pr.add_argument("--reviewer-tier", default=None, help="Override reviewer tier (e.g. security).")
+    p_pr.add_argument("--model", default=None, help="Approved alternative model ID within the tier.")
+    p_pr.add_argument("--max-cost-usd", type=float, default=None, help="Optional USD cost cap for the loop.")
     p_pr.set_defaults(handler=_cmd_run_pr_review)
 
     p_scrape = run_sub.add_parser(
@@ -884,7 +973,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_scrape.add_argument(
         "--demo", action="store_true", help="Run in offline demo mode."
     )
+    p_scrape.add_argument("--open-issue", action="store_true", help="Open a GitHub bug issue on failure.")
+    p_scrape.add_argument("--deploy-workflow", default=None, help="Optional GitHub Actions workflow filename to dispatch on dev.")
+    p_scrape.add_argument("--dev-verify-url", default=None, help="Optional dev URL to verify selector after fix.")
     p_scrape.set_defaults(handler=_cmd_run_scraping_fleet)
+
+    p_fleet = run_sub.add_parser("fleet", parents=[json_parent], help="Run all enabled scraper fleet targets.")
+    p_fleet.add_argument("--targets", default=None, help="Comma-separated target names to run.")
+    p_fleet.add_argument("--approve", action="store_true", help="Approve HITL-gated actions.")
+    p_fleet.add_argument("--demo", action="store_true", help="Run in offline demo mode.")
+    p_fleet.set_defaults(handler=_cmd_run_fleet)
+
+    p_ci = run_sub.add_parser("ci-triage", parents=[json_parent], help="Diagnose failing CI/CD runs.")
+    p_ci.add_argument("--repo", default=None)
+    p_ci.add_argument("--branch", default="main")
+    p_ci.add_argument("--env", default="dev-ci")
+    p_ci.add_argument("--run-id", type=int, default=None)
+    p_ci.add_argument("--log-excerpt", default=None)
+    p_ci.add_argument("--open-issue", action="store_true")
+    p_ci.add_argument("--open-pr", action="store_true")
+    p_ci.add_argument("--approve", action="store_true")
+    p_ci.add_argument("--demo", action="store_true")
+    p_ci.set_defaults(handler=_cmd_run_ci_triage)
 
     p_bot = run_sub.add_parser(
         "bot", parents=[json_parent], help="Run a declarative YAML bot."

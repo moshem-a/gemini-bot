@@ -1,12 +1,12 @@
 {
   "name": "agentops-automations",
   "displayName": "AgentOps Automations",
-  "version": "0.1.0",
-  "description": "Replaces repetitive internal automation bots (like Grokbot) with governed Google ADK 2.0 graph workflows and Cloud Run environment snapshots. Strictly scoped to platform and operational automations without replacing developers' coding IDE.",
+  "version": "0.3.0",
+  "description": "Replaces repetitive internal automation bots (like Grokbot/Grokbuild) with governed Google ADK 2.0 graph workflows, persistent repo-backed memory, CI/CD triage, multi-target scraping fleets, and Cloud Run environment snapshots. Strictly scoped to platform and operational automations without replacing developers' coding IDE.",
   "author": "AgentOps POC",
   "suggestedPrompts": [
-    "Run the architect workflow to draft an ADR for a rate-limited ingestion service",
-    "Run the PR review loop on PR #42 using the dev-python snapshot in demo mode",
-    "Check scraping fleet health for pricing-scraper or scaffold a new YAML automation bot"
+    "Run the architect workflow (refine_passes=2) to draft an ADR for a rate-limited ingestion service",
+    "Run the PR review loop on PR #2 (coder or security tier) or triage the latest failing CI run",
+    "Run the scraping fleet batch or create a lightweight GTM/ops bot with persistent memory"
   ]
 }

@@ -1,0 +1,31 @@
+name: lightweight
+description: "No-heavy-VM lightweight profile for non-dev, GTM, ops digests, and personal-assistant bots without developer secrets."
+base_image: python:3.13-slim
+packages:
+  - httpx
+system_packages: []
+secrets: {}
+mcp_servers: []
+model_tier_default: fast
+check_commands: []
+permissions:
+  allowed_roles:
+    - engineer
+    - platform
+    - ops
+    - gtm
+    - viewer
+  can_edit:
+    - platform
+    - ops
+  hitl_required_tools:
+    - open_pr
+    - open_issue
+    - trigger_workflow
+    - deploy_dev
+    - deploy_prod
+  allowed_workspace_paths:
+    - "outputs"
+cpu: "1"
+memory: "512Mi"
+max_instances: 10

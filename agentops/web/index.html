@@ -124,10 +124,19 @@
                   <input id="pr-max-iter" name="max_iterations" type="number" dir="ltr" min="1" max="5" step="1" value="3" required>
                 </div>
               </div>
-              <div class="field">
-                <label for="pr-env">סביבה</label>
-                <select id="pr-env" name="environment" dir="ltr" data-env-select="dev-python"></select>
-              </div>
+                <div class="field">
+                  <label for="pr-env">סביבה</label>
+                  <select id="pr-env" name="environment" dir="ltr" data-env-select="dev-python"></select>
+                </div>
+                <div class="field">
+                  <label for="pr-reviewer-tier">רמת Reviewer</label>
+                  <select id="pr-reviewer-tier" name="reviewer_tier" dir="ltr">
+                    <option value="">ברירת מחדל (coder)</option>
+                    <option value="coder">coder (gemini-4-neon)</option>
+                    <option value="security">security (CyberStrike v4+)</option>
+                    <option value="architect">architect (gemini-4-argon)</option>
+                  </select>
+                </div>
               <div class="checkbox-group">
                 <label class="checkbox-row">
                   <input id="pr-post-review" name="post_review" type="checkbox" checked>
@@ -180,8 +189,17 @@
                 <label for="sc-file">קובץ יעד (<span dir="ltr">target_file</span>)</label>
                 <input id="sc-file" name="target_file" type="text" dir="ltr" value="scrapers/catalog_scraper.py">
               </div>
-              <div class="card-footer">
+              <div class="field">
+                <label for="sc-deploy-wf">Workflow לפריסת Dev (אופציונלי)</label>
+                <input id="sc-deploy-wf" name="deploy_workflow" type="text" dir="ltr" placeholder="deploy-dev.yml">
+              </div>
+              <label class="checkbox-row">
+                <input id="sc-open-issue" name="open_issue_on_failure" type="checkbox" checked>
+                <span>פתח באג (<span dir="ltr">Issue</span>) אוטומטית בכישלון</span>
+              </label>
+              <div class="card-footer stack-xs">
                 <button type="submit" class="btn btn-primary btn-block">בדוק ותקן סקרייפר</button>
+                <button id="btn-run-fleet-batch" type="button" class="btn btn-secondary btn-block">הרץ את כל הצי (<span dir="ltr">fleets/scrapers.yaml</span>)</button>
               </div>
             </form>
           </article>
@@ -214,6 +232,22 @@
                 <label for="arch-requirements">דרישות ותכולה</label>
                 <textarea id="arch-requirements" name="requirements" rows="4" dir="auto" placeholder="תאר את הדרישות הפונקציונליות, האבטחה והסקייל של הרכיב..." required></textarea>
               </div>
+              <div class="grid-2-tight">
+                <div class="field">
+                  <label for="arch-refine">סבבי חשיבה (<span dir="ltr">refine</span>)</label>
+                  <select id="arch-refine" name="refine_passes" dir="ltr">
+                    <option value="1">1 (מהיר)</option>
+                    <option value="2">2 (ביקורת עצמית)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="arch-model-override">מודל חלופי מאושר</label>
+                  <select id="arch-model-override" name="model_override" dir="ltr">
+                    <option value="">ברירת מחדל (gemini-4-argon)</option>
+                    <option value="gemini-4-carbon">gemini-4-carbon</option>
+                  </select>
+                </div>
+              </div>
               <div class="checkbox-group">
                 <label class="checkbox-row">
                   <input id="arch-open-pr" name="open_pr" type="checkbox" checked>
@@ -222,6 +256,45 @@
               </div>
               <div class="card-footer">
                 <button type="submit" class="btn btn-primary btn-block">צור תוכנית ארכיטקטורה</button>
+              </div>
+            </form>
+          </article>
+          <!-- CI/CD Failure Triage (Scenario 4) -->
+          <article class="card scenario-card">
+            <div class="card-head">
+              <div>
+                <h3 dir="ltr">CI/CD Failure Triage</h3>
+                <p class="muted text-sm">בדיקת ריצות <span dir="ltr">GitHub Actions</span> שנכשלו או לוג מודבק, אבחון ופתיחת <span dir="ltr">Issue/PR</span>.</p>
+              </div>
+              <span class="badge badge-warning">HITL</span>
+            </div>
+            <form id="form-ci-triage" class="stack-sm scenario-form">
+              <div class="grid-2-tight">
+                <div class="field">
+                  <label for="ci-repo">ריפו (<span dir="ltr">owner/repo</span>)</label>
+                  <input id="ci-repo" name="repo" type="text" dir="ltr" placeholder="moshem-a/gemini-bot-sandbox">
+                </div>
+                <div class="field">
+                  <label for="ci-branch">ענף</label>
+                  <input id="ci-branch" name="branch" type="text" dir="ltr" value="main">
+                </div>
+              </div>
+              <div class="field field-grow">
+                <label for="ci-log">קטע לוג כישלון (אופציונלי — אם ריק נשלף מ-<span dir="ltr">Actions</span>)</label>
+                <textarea id="ci-log" name="log_excerpt" rows="3" dir="ltr" placeholder="FAILED tests/test_app.py::test_foo - AssertionError..."></textarea>
+              </div>
+              <div class="checkbox-group">
+                <label class="checkbox-row">
+                  <input id="ci-open-issue" name="open_issue" type="checkbox">
+                  <span>פתח <span dir="ltr">Issue</span> על התקלה</span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="ci-open-pr" name="open_pr" type="checkbox">
+                  <span>פתח <span dir="ltr">PR</span> תיקון (דורש <span dir="ltr">HITL</span>)</span>
+                </label>
+              </div>
+              <div class="card-footer">
+                <button type="submit" class="btn btn-primary btn-block">אבחן כשל CI/CD</button>
               </div>
             </form>
           </article>
@@ -369,12 +442,73 @@
                   <input type="checkbox" name="tools" value="fetch_url">
                   <span><strong dir="ltr">fetch_url</strong><small class="muted">שליפת עמוד מאתר מאושר</small></span>
                 </label>
+                <label class="checkbox-card">
+                  <input type="checkbox" name="tools" value="list_issues">
+                  <span><strong dir="ltr">list_issues</strong><small class="muted">שליפת באגים/Issues פתוחים</small></span>
+                </label>
+                <label class="checkbox-card">
+                  <input type="checkbox" name="tools" value="list_workflow_runs">
+                  <span><strong dir="ltr">list_workflow_runs</strong><small class="muted">בדיקת ריצות CI ב-Actions</small></span>
+                </label>
                 <label class="checkbox-card checkbox-card-warn">
                   <input type="checkbox" name="tools" value="open_issue" id="bot-tool-open-issue">
                   <span><strong dir="ltr">open_issue</strong><small class="muted">פתיחת Issue (פעולת כתיבה)</small></span>
                 </label>
+                <label class="checkbox-card checkbox-card-warn">
+                  <input type="checkbox" name="tools" value="open_pr" id="bot-tool-open-pr">
+                  <span><strong dir="ltr">open_pr</strong><small class="muted">פתיחת PR עם שינויים (HITL)</small></span>
+                </label>
+                <label class="checkbox-card checkbox-card-warn">
+                  <input type="checkbox" name="tools" value="comment_pr" id="bot-tool-comment-pr">
+                  <span><strong dir="ltr">comment_pr</strong><small class="muted">תגובה על PR/Issue (HITL)</small></span>
+                </label>
               </div>
             </fieldset>
+
+            <details class="details-card">
+              <summary class="details-summary">הגדרות חייל (Repo-backed), זיכרון, התראות ושרשור (אופציונלי)</summary>
+              <div class="details-body stack-sm">
+                <div class="grid-3-compact">
+                  <div class="field">
+                    <label for="bot-memory-mode">מצב זיכרון (<span dir="ltr">memory_mode</span>)</label>
+                    <select id="bot-memory-mode" name="memory_mode" dir="ltr">
+                      <option value="none">none (ללא זיכרון)</option>
+                      <option value="read">read (קריאה בלבד)</option>
+                      <option value="append">append (קרא + שמור מסקנות)</option>
+                      <option value="pr">pr (שמור מסקנות ב-PR)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="bot-selector"><span dir="ltr">CSS Selector</span></label>
+                    <input id="bot-selector" name="selector" type="text" dir="ltr" placeholder="p.price_color">
+                  </div>
+                  <div class="field">
+                    <label for="bot-notify-env">משתנה Webhook להתראה</label>
+                    <input id="bot-notify-env" name="notify_webhook_env" type="text" dir="ltr" placeholder="SLACK_WEBHOOK_URL">
+                  </div>
+                </div>
+                <div class="grid-2">
+                  <div class="field">
+                    <label for="bot-inst-repo">ריפו הוראות "חייל" (<span dir="ltr">instruction_repo</span>)</label>
+                    <input id="bot-inst-repo" name="instruction_repo" type="text" dir="ltr" placeholder="owner/soldiers-repo">
+                  </div>
+                  <div class="field">
+                    <label for="bot-inst-path">נתיב קובץ הוראות (<span dir="ltr">instruction_path</span>)</label>
+                    <input id="bot-inst-path" name="instruction_path" type="text" dir="ltr" placeholder="roles/scraper-watcher.md">
+                  </div>
+                </div>
+                <div class="grid-2">
+                  <div class="field">
+                    <label for="bot-mem-repo">ריפו זיכרון/מסקנות (<span dir="ltr">memory_repo</span>)</label>
+                    <input id="bot-mem-repo" name="memory_repo" type="text" dir="ltr" placeholder="owner/soldiers-repo">
+                  </div>
+                  <div class="field">
+                    <label for="bot-mem-path">נתיב קובץ מסקנות (<span dir="ltr">memory_path</span>)</label>
+                    <input id="bot-mem-path" name="memory_path" type="text" dir="ltr" placeholder="memory/watcher-log.md">
+                  </div>
+                </div>
+              </div>
+            </details>
 
             <label class="checkbox-row checkbox-highlight">
               <input id="bot-hitl" name="hitl_required" type="checkbox">
@@ -383,7 +517,7 @@
 
             <div class="field">
               <label for="bot-instruction">הנחיית מערכת (<span dir="ltr">instruction</span>)</label>
-              <textarea id="bot-instruction" name="instruction" rows="6" dir="auto" required placeholder="הנחה את הבוט כיצד לנתח את הנתונים, כיצד לנסח את הפלט, וציין שכל מידע חיצוני הוא לא-מהימן."></textarea>
+              <textarea id="bot-instruction" name="instruction" rows="6" dir="auto" placeholder="הנחה את הבוט כיצד לנתח את הנתונים, כיצד לנסח את הפלט, או השאר ריק אם הוגדר ריפו הוראות חייל למטה."></textarea>
             </div>
 
             <div id="bot-save-error" class="banner banner-error" role="alert" hidden></div>
@@ -580,7 +714,7 @@
               </div>
               <div class="meta-row">
                 <span class="meta-label">אירועים</span>
-                <code dir="ltr">pull_request (opened, synchronize, reopened)</code>
+                <code dir="ltr">pull_request, workflow_run, issues (label: agentops), issue_comment (@agentops review|architect|status)</code>
               </div>
               <div class="meta-row">
                 <span class="meta-label">חתימה</span>
@@ -611,10 +745,14 @@
             <div class="section-head">
               <div>
                 <h3 dir="ltr">Cloud Scheduler</h3>
-                <p class="muted text-sm">פקודות <span dir="ltr">gcloud</span> אוטומטיות עבור כל בוט שמוגדר לו <code dir="ltr">schedule_cron</code>.</p>
+                <p class="muted text-sm">פקודות <span dir="ltr">gcloud</span> אוטומטיות ותצוגת סנכרון עבור בוטים עם <code dir="ltr">schedule_cron</code> וצי הסקרייפרים.</p>
               </div>
-              <span id="scheduler-count" class="badge badge-neutral"></span>
+              <div class="row-actions">
+                <span id="scheduler-count" class="badge badge-neutral"></span>
+                <button id="btn-sync-schedules-preview" type="button" class="btn btn-secondary btn-sm">תצוגת סנכרון API</button>
+              </div>
             </div>
+            <div id="scheduler-sync-result" class="banner banner-info" role="status" hidden></div>
             <div id="scheduler-snippets" class="stack-md"></div>
             <p id="scheduler-empty" class="muted text-sm empty-inline" hidden>לא נמצאו בוטים עם <code dir="ltr">schedule_cron</code>. הוסף תזמון בלשונית «יצירת תרחיש חדש».</p>
             <p class="field-hint">המלצת אבטחה: בייצור הזרק את אסימון הגישה מ-<span dir="ltr">Secret Manager</span> או השתמש באימות <span dir="ltr">OIDC</span> של <span dir="ltr">Cloud Run IAM</span>.</p>
@@ -634,7 +772,7 @@
               </div>
               <div class="mini-card">
                 <strong dir="ltr">plugin/skills/ &amp; rules/</strong>
-                <p class="muted text-sm"><span dir="ltr">architect</span>, <span dir="ltr">pr-review-loop</span>, <span dir="ltr">scraper-ops</span>, <span dir="ltr">create-automation</span>.</p>
+                <p class="muted text-sm"><span dir="ltr">architect</span>, <span dir="ltr">pr-review-loop</span>, <span dir="ltr">scraper-ops</span>, <span dir="ltr">ci-triage</span>, <span dir="ltr">create-automation</span>.</p>
               </div>
             </div>
           </article>
