@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,25 @@ from agentops.schemas import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SAFE_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
-DEFAULT_ALLOWED_ORIGINS = ["http://127.0.0.1:8000", "http://localhost:8000"]
+DEFAULT_ALLOWED_SCRAPER_HOSTS = ["books.toscrape.com", "quotes.toscrape.com", "example.com"]
+DEFAULT_ALLOWED_ORIGINS = [
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+    "http://127.0.0.1:8001",
+    "http://localhost:8001",
+]
+
+
+def load_dotenv_if_enabled(root: Path | None = None) -> bool:
+    """Load `.env` without overriding existing variables unless disabled or running under pytest."""
+    if os.environ.get("AGENTOPS_DISABLE_DOTENV") == "1" or "pytest" in sys.modules:
+        return False
+    env_path = (root or REPO_ROOT).resolve() / ".env"
+    if not env_path.is_file():
+        return False
+    from dotenv import load_dotenv
+
+    return bool(load_dotenv(env_path, override=False))
 
 
 def validate_safe_name(name: str, kind: str = "name") -> str:
@@ -90,17 +109,32 @@ def _parse_allowed_origins(value: str | None) -> list[str]:
     return origins or list(DEFAULT_ALLOWED_ORIGINS)
 
 
+def _parse_allowed_scraper_hosts(value: str | None) -> list[str]:
+    if value is None or not value.strip():
+        return list(DEFAULT_ALLOWED_SCRAPER_HOSTS)
+    hosts = [item.strip().lower().rstrip(".") for item in value.split(",") if item.strip()]
+    for host in hosts:
+        if "*" in host or any(ch.isspace() for ch in host) or "/" in host or "\\" in host:
+            raise ValueError("Invalid or wildcard host in AGENTOPS_ALLOWED_SCRAPER_HOSTS")
+    return hosts or list(DEFAULT_ALLOWED_SCRAPER_HOSTS)
+
+
 @dataclass
 class AppSettings:
     """Runtime settings read freshly from process environment variables."""
 
     use_vertexai: bool = True
     gcp_project: str | None = None
-    gcp_location: str = "us-central1"
+    gcp_location: str = "global"
     gemini_api_key: str | None = field(default=None, repr=False)
     api_token: str | None = field(default=None, repr=False)
     github_webhook_secret: str | None = field(default=None, repr=False)
+    github_token: str | None = field(default=None, repr=False)
+    default_repo: str | None = None
     allowed_origins: list[str] = field(default_factory=lambda: list(DEFAULT_ALLOWED_ORIGINS))
+    allowed_scraper_hosts: list[str] = field(
+        default_factory=lambda: list(DEFAULT_ALLOWED_SCRAPER_HOSTS)
+    )
     host: str = "127.0.0.1"
     port: int = 8000
     rate_limit_rpm: int = 60
@@ -112,25 +146,44 @@ class AppSettings:
         self.gemini_api_key = _optional_str(self.gemini_api_key)
         self.api_token = _optional_str(self.api_token)
         self.github_webhook_secret = _optional_str(self.github_webhook_secret)
+        self.github_token = _optional_str(self.github_token)
+        self.default_repo = _optional_str(self.default_repo)
         self.runs_log_path = Path(self.runs_log_path)
         for origin in self.allowed_origins:
             if "*" in origin:
                 raise ValueError("Wildcard '*' is not allowed in allowed_origins")
+        cleaned_hosts: list[str] = []
+        for host in self.allowed_scraper_hosts:
+            normalized = host.strip().lower().rstrip(".")
+            if not normalized:
+                continue
+            if "*" in normalized:
+                raise ValueError("Wildcard '*' is not allowed in allowed_scraper_hosts")
+            cleaned_hosts.append(normalized)
+        self.allowed_scraper_hosts = cleaned_hosts
 
 
 def get_settings() -> AppSettings:
     """Read current settings directly from `os.environ` without caching secrets."""
     raw_log = _optional_str(os.environ.get("AGENTOPS_RUNS_LOG"))
     runs_log_path = Path(raw_log).expanduser() if raw_log else REPO_ROOT / ".agentops" / "runs.jsonl"
+    github_token = _optional_str(os.environ.get("GITHUB_TOKEN")) or _optional_str(
+        os.environ.get("GH_TOKEN")
+    )
 
     return AppSettings(
         use_vertexai=_parse_bool(os.environ.get("GOOGLE_GENAI_USE_VERTEXAI"), default=True),
         gcp_project=_optional_str(os.environ.get("GOOGLE_CLOUD_PROJECT")),
-        gcp_location=_optional_str(os.environ.get("GOOGLE_CLOUD_LOCATION")) or "us-central1",
+        gcp_location=_optional_str(os.environ.get("GOOGLE_CLOUD_LOCATION")) or "global",
         gemini_api_key=_optional_str(os.environ.get("GEMINI_API_KEY")),
         api_token=_optional_str(os.environ.get("AGENTOPS_API_TOKEN")),
         github_webhook_secret=_optional_str(os.environ.get("GITHUB_WEBHOOK_SECRET")),
+        github_token=github_token,
+        default_repo=_optional_str(os.environ.get("AGENTOPS_DEFAULT_REPO")),
         allowed_origins=_parse_allowed_origins(os.environ.get("AGENTOPS_ALLOWED_ORIGINS")),
+        allowed_scraper_hosts=_parse_allowed_scraper_hosts(
+            os.environ.get("AGENTOPS_ALLOWED_SCRAPER_HOSTS")
+        ),
         host=_optional_str(os.environ.get("AGENTOPS_HOST")) or "127.0.0.1",
         port=_parse_int(os.environ.get("AGENTOPS_PORT"), default=8000, name="AGENTOPS_PORT", minimum=1, maximum=65535),
         rate_limit_rpm=_parse_int(
@@ -188,6 +241,24 @@ def list_environments(root: Path | None = None) -> list[EnvironmentProfile]:
     ]
 
 
+def save_environment(env: EnvironmentProfile, root: Path | None = None) -> Path:
+    """Validate and save an `EnvironmentProfile` to `environments/<name>.yaml`."""
+    payload = env.model_dump() if isinstance(env, EnvironmentProfile) else env
+    validated = EnvironmentProfile.model_validate(payload)
+    safe_name = validate_safe_name(validated.name, kind="environment")
+    base = (root or REPO_ROOT).resolve()
+    env_dir = base / "environments"
+    env_dir.mkdir(parents=True, exist_ok=True)
+    path = resolve_within(env_dir, f"{safe_name}.yaml")
+    serialized = yaml.safe_dump(
+        validated.model_dump(mode="json", exclude_none=True),
+        sort_keys=False,
+        allow_unicode=True,
+    )
+    path.write_text(serialized, encoding="utf-8")
+    return path
+
+
 def load_bot(name: str, root: Path | None = None) -> BotDefinition:
     """Load and validate `bots/<name>.yaml`."""
     safe_name = validate_safe_name(name, kind="bot")
@@ -211,6 +282,36 @@ def list_bots(root: Path | None = None) -> list[BotDefinition]:
         for path in sorted(bots_dir.glob("*.yaml"))
         if path.is_file()
     ]
+
+
+def save_bot(bot: BotDefinition, root: Path | None = None) -> Path:
+    """Validate a `BotDefinition` (including environment and tier) and save to `bots/<name>.yaml`."""
+    payload = bot.model_dump() if isinstance(bot, BotDefinition) else bot
+    validated = BotDefinition.model_validate(payload)
+    safe_name = validate_safe_name(validated.name, kind="bot")
+    base = (root or REPO_ROOT).resolve()
+    load_environment(validated.environment, root=base)
+    resolve_tier(validated.model_tier, root=base)
+    bots_dir = base / "bots"
+    bots_dir.mkdir(parents=True, exist_ok=True)
+    path = resolve_within(bots_dir, f"{safe_name}.yaml")
+    serialized = yaml.safe_dump(
+        validated.model_dump(mode="json", exclude_none=True),
+        sort_keys=False,
+        allow_unicode=True,
+    )
+    path.write_text(serialized, encoding="utf-8")
+    return path
+
+
+def delete_bot(name: str, root: Path | None = None) -> None:
+    """Delete a declarative bot file `bots/<name>.yaml`, raising `FileNotFoundError` if absent."""
+    safe_name = validate_safe_name(name, kind="bot")
+    base = (root or REPO_ROOT).resolve()
+    path = resolve_within(base / "bots", f"{safe_name}.yaml")
+    if not path.is_file():
+        raise FileNotFoundError(f"Bot configuration not found: {safe_name}")
+    path.unlink()
 
 
 def resolve_tier(

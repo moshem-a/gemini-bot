@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import re
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # Use \A...\Z instead of ^...$ so trailing newlines cannot bypass validation.
 ENTITY_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
+REPO_SLUG_RE = re.compile(r"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 BASE_IMAGE_RE = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9._/@:-]{0,254}\Z")
 PIP_PACKAGE_RE = re.compile(
     r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,100}"
@@ -48,6 +50,53 @@ def validate_secret_key(value: str) -> str:
     if not isinstance(value, str) or not ENV_VAR_KEY_RE.match(value):
         raise ValueError(f"Invalid secret environment variable name: {value!r}")
     return value
+
+
+def _is_sensitive_filename(name: str) -> bool:
+    lowered = name.lower()
+    return (
+        lowered == ".env"
+        or lowered.startswith(".env.")
+        or lowered.endswith(".pem")
+        or lowered.endswith(".key")
+        or lowered.startswith("id_rsa")
+    )
+
+
+def _validate_optional_repo(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if not REPO_SLUG_RE.match(stripped):
+        raise ValueError(f"Invalid repository slug: {value!r}")
+    owner, name = stripped.split("/", 1)
+    if owner in {".", ".."} or name in {".", ".."}:
+        raise ValueError(f"Invalid repository slug: {value!r}")
+    return stripped
+
+
+def _validate_optional_http_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    parsed = urlparse(stripped)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"Invalid target_url: {value!r}")
+    return stripped
+
+
+BotToolName = Literal[
+    "list_prs",
+    "get_repo_tree",
+    "read_repo_file",
+    "fetch_url",
+    "open_issue",
+    "open_pr",
+]
 
 
 class _StrictModel(BaseModel):
@@ -186,6 +235,9 @@ class BotDefinition(_StrictModel):
     instruction: str = Field(min_length=1)
     output_dir: str = "outputs"
     hitl_required: bool = False
+    repo: str | None = None
+    target_url: str | None = None
+    tools: list[BotToolName] = Field(default_factory=list)
 
     @field_validator("name", "environment")
     @classmethod
@@ -193,6 +245,24 @@ class BotDefinition(_StrictModel):
         if not ENTITY_NAME_RE.match(value):
             raise ValueError(f"Invalid identifier: {value!r}")
         return value
+
+    @field_validator("schedule_cron")
+    @classmethod
+    def _check_schedule_cron(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped if stripped else None
+
+    @field_validator("repo")
+    @classmethod
+    def _check_repo(cls, value: str | None) -> str | None:
+        return _validate_optional_repo(value)
+
+    @field_validator("target_url")
+    @classmethod
+    def _check_target_url(cls, value: str | None) -> str | None:
+        return _validate_optional_http_url(value)
 
     @field_validator("output_dir")
     @classmethod
@@ -245,6 +315,30 @@ class ReviewVerdict(_StrictModel):
     issues: list[ReviewIssue] = Field(default_factory=list)
 
 
+class FileUpdate(_StrictModel):
+    """A full-file replacement proposed by a developer or remediation step."""
+
+    path: str
+    content: str
+
+    @field_validator("path")
+    @classmethod
+    def _check_path(cls, value: str) -> str:
+        if (
+            not isinstance(value, str)
+            or not value
+            or value.startswith("/")
+            or "\\" in value
+            or "\x00" in value
+        ):
+            raise ValueError(f"Invalid file update path: {value!r}")
+        parts = value.split("/")
+        for part in parts:
+            if not part or part in {".", ".."} or _is_sensitive_filename(part):
+                raise ValueError(f"Invalid or sensitive file update path: {value!r}")
+        return value
+
+
 class DeveloperPatch(_StrictModel):
     """Structured patch produced by the developer step in the PR review loop."""
 
@@ -252,6 +346,7 @@ class DeveloperPatch(_StrictModel):
     files_changed: list[str]
     patch_diff: str
     addressed_issues: int = 0
+    updated_files: list[FileUpdate] = Field(default_factory=list)
 
 
 class ScraperHealth(_StrictModel):
@@ -262,6 +357,10 @@ class ScraperHealth(_StrictModel):
     status_code: int
     error_message: str | None = None
     failure_rate_pct: float = 0.0
+    target_url: str | None = None
+    selector: str | None = None
+    matched_count: int | None = None
+    sample_values: list[str] = Field(default_factory=list)
 
 
 class ScraperDiagnosis(_StrictModel):
@@ -273,6 +372,8 @@ class ScraperDiagnosis(_StrictModel):
     proposed_fix: str
     target_file: str
     safe_to_auto_verify: bool = True
+    updated_selector: str | None = None
+    updated_file_content: str | None = None
 
 
 class ScraperVerification(_StrictModel):
@@ -316,3 +417,23 @@ class RunRequest(_StrictModel):
     payload: dict[str, Any] = Field(default_factory=dict)
     bot_name: str | None = None
     model_tier_override: str | None = None
+
+
+class BotGenerateRequest(_StrictModel):
+    """API request payload for generating a declarative bot definition from natural language."""
+
+    description: str = Field(min_length=5, max_length=2000)
+    repo: str | None = None
+    environment: str = "dev-python"
+    model_tier: str = "fast"
+
+    @field_validator("repo")
+    @classmethod
+    def _check_repo(cls, value: str | None) -> str | None:
+        return _validate_optional_repo(value)
+
+
+class ApproveRunRequest(_StrictModel):
+    """API request payload for approving or rejecting a paused HITL run."""
+
+    approved: bool = True

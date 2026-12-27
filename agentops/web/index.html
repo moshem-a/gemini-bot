@@ -1,0 +1,679 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AgentOps Control Center</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+
+  <!-- Initial boot / session check -->
+  <main id="boot-view" class="center-stage">
+    <div class="boot-card">
+      <span class="spinner" aria-hidden="true"></span>
+      <p class="muted">טוען את מרכז הבקרה...</p>
+    </div>
+  </main>
+
+  <!-- Login view -->
+  <main id="login-view" class="center-stage" hidden>
+    <section class="card login-card" aria-labelledby="login-heading">
+      <div class="brand brand-lg">
+        <span class="brand-mark" aria-hidden="true">AO</span>
+        <div>
+          <h1 id="login-heading" class="login-title" dir="ltr">AgentOps Control Center</h1>
+          <p class="muted text-sm">הרצה חיה, בקרת HITL וניהול אוטומציות</p>
+        </div>
+      </div>
+
+      <div id="login-unconfigured" class="banner banner-warning" role="alert" hidden>
+        <strong>השרת מופעל ללא אסימון גישה.</strong>
+        <p class="text-sm">הגדר <code dir="ltr">AGENTOPS_API_TOKEN</code> בקובץ <code dir="ltr">.env</code> או הפעל את השרת מחדש דרך ה-CLI המקומי כדי לקבל אסימון חד-פעמי.</p>
+      </div>
+
+      <div id="login-error" class="banner banner-error" role="alert" hidden></div>
+
+      <form id="login-form" class="stack-md" novalidate>
+        <div class="field">
+          <label for="login-token">אסימון גישה (<span dir="ltr">AGENTOPS_API_TOKEN</span>)</label>
+          <input
+            id="login-token"
+            name="token"
+            type="password"
+            dir="ltr"
+            autocomplete="current-password"
+            placeholder="הדבק את האסימון מקובץ .env או מפלט הטרמינל"
+            required
+          >
+          <p class="field-hint">ההזדהות נשמרת בעוגיית <code dir="ltr">HttpOnly</code> מאובטחת בלבד, ללא אחסון בדפדפן.</p>
+        </div>
+        <button id="login-submit" type="submit" class="btn btn-primary btn-block">התחבר</button>
+      </form>
+    </section>
+  </main>
+
+  <!-- Authenticated application shell -->
+  <div id="app-shell" class="app-shell" hidden>
+    <header class="topbar">
+      <div class="container topbar-inner">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">AO</span>
+          <span class="brand-title" dir="ltr">AgentOps Control Center</span>
+        </div>
+
+        <div class="topbar-status" aria-label="סטטוס חיבורים">
+          <span id="pill-github" class="status-pill pill-neutral">GitHub: בודק...</span>
+          <span id="pill-gemini" class="status-pill pill-neutral">Gemini: בודק...</span>
+        </div>
+
+        <div class="topbar-actions">
+          <button id="btn-refresh-status" type="button" class="btn btn-secondary btn-sm">רענן סטטוס</button>
+          <button id="btn-logout" type="button" class="btn btn-ghost btn-sm">התנתק</button>
+        </div>
+      </div>
+
+      <nav class="tabbar" aria-label="ניווט ראשי">
+        <div class="container tabbar-inner" role="tablist">
+          <button id="tab-btn-run" type="button" class="tab-btn is-active" role="tab" aria-selected="true" aria-controls="panel-run" data-tab="run">הרצת תרחישים</button>
+          <button id="tab-btn-builder" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-builder" data-tab="builder">יצירת תרחיש חדש</button>
+          <button id="tab-btn-envs" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-envs" data-tab="envs">סביבות (Snapshots)</button>
+          <button id="tab-btn-history" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-history" data-tab="history">היסטוריה ועלויות</button>
+          <button id="tab-btn-integrations" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-integrations" data-tab="integrations">חיבורים ואוטומציה</button>
+        </div>
+      </nav>
+    </header>
+
+    <main class="container main-content">
+      <div id="status-warning-banner" class="banner banner-warning stack-xs" role="status" hidden></div>
+
+      <!-- TAB 1: Run Live -->
+      <section id="panel-run" class="tab-panel stack-lg" role="tabpanel" aria-labelledby="tab-btn-run" data-panel="run">
+        <div class="section-head">
+          <div>
+            <h2>הרצת תרחישים חיים</h2>
+            <p class="muted text-sm">כל ריצה מתבצעת ישירות מול השרת, <span dir="ltr">GitHub</span> ו-<span dir="ltr">Gemini</span> (ללא מצב דמה).</p>
+          </div>
+          <span class="badge badge-live" dir="ltr">100% LIVE</span>
+        </div>
+
+        <div class="grid-3">
+          <!-- PR Review Loop -->
+          <article class="card scenario-card">
+            <div class="card-head">
+              <div>
+                <h3 dir="ltr">PR Review Loop</h3>
+                <p class="muted text-sm">סקירת קוד איטרטיבית, הצעת תיקונים, הרצת בדיקות ופרסום ל-<span dir="ltr">GitHub</span>.</p>
+              </div>
+              <span class="badge badge-neutral" dir="ltr">coder / fast</span>
+            </div>
+            <form id="form-pr-review" class="stack-sm scenario-form">
+              <div class="field">
+                <label for="pr-repo">ריפו (<span dir="ltr">owner/repo</span>)</label>
+                <input id="pr-repo" name="repo" type="text" dir="ltr" required placeholder="moshem-a/gemini-bot-sandbox">
+              </div>
+              <div class="grid-2-tight">
+                <div class="field">
+                  <label for="pr-number">מספר <span dir="ltr">PR</span></label>
+                  <input id="pr-number" name="pr_number" type="number" dir="ltr" min="1" step="1" value="1" required>
+                </div>
+                <div class="field">
+                  <label for="pr-max-iter">מקס׳ איטרציות</label>
+                  <input id="pr-max-iter" name="max_iterations" type="number" dir="ltr" min="1" max="5" step="1" value="3" required>
+                </div>
+              </div>
+              <div class="field">
+                <label for="pr-env">סביבה</label>
+                <select id="pr-env" name="environment" dir="ltr" data-env-select="dev-python"></select>
+              </div>
+              <div class="checkbox-group">
+                <label class="checkbox-row">
+                  <input id="pr-post-review" name="post_review" type="checkbox" checked>
+                  <span>פרסם <span dir="ltr">Review</span> ב-<span dir="ltr">GitHub</span></span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="pr-push-fixes" name="push_fixes" type="checkbox" checked>
+                  <span>דחוף תיקון לענף ה-<span dir="ltr">PR</span></span>
+                </label>
+              </div>
+              <div class="card-footer">
+                <button type="submit" class="btn btn-primary btn-block">הרץ PR Review</button>
+              </div>
+            </form>
+          </article>
+
+          <!-- Scraping Fleet (HITL) -->
+          <article class="card scenario-card">
+            <div class="card-head">
+              <div>
+                <h3 dir="ltr">Scraping Fleet (HITL)</h3>
+                <p class="muted text-sm">ניטור סקרייפר, אבחון <span dir="ltr">selector</span> שבור, פתיחת <span dir="ltr">PR</span> לאחר אישור אנושי.</p>
+              </div>
+              <span class="badge badge-warning">HITL</span>
+            </div>
+            <form id="form-scraping" class="stack-sm scenario-form">
+              <div class="grid-2-tight">
+                <div class="field">
+                  <label for="sc-name">שם סקרייפר</label>
+                  <input id="sc-name" name="scraper_name" type="text" dir="ltr" value="catalog-scraper" required>
+                </div>
+                <div class="field">
+                  <label for="sc-env">סביבה</label>
+                  <select id="sc-env" name="environment" dir="ltr" data-env-select="dev-scraper"></select>
+                </div>
+              </div>
+              <div class="field">
+                <label for="sc-repo">ריפו (<span dir="ltr">owner/repo</span>)</label>
+                <input id="sc-repo" name="repo" type="text" dir="ltr" placeholder="moshem-a/gemini-bot-sandbox">
+              </div>
+              <div class="field">
+                <label for="sc-url">כתובת יעד (<span dir="ltr">target_url</span>)</label>
+                <input id="sc-url" name="target_url" type="url" dir="ltr" placeholder="https://books.toscrape.com/" required>
+              </div>
+              <div class="field">
+                <label for="sc-selector"><span dir="ltr">CSS Selector</span></label>
+                <input id="sc-selector" name="selector" type="text" dir="ltr" value="p.broken-price-selector">
+              </div>
+              <div class="field">
+                <label for="sc-file">קובץ יעד (<span dir="ltr">target_file</span>)</label>
+                <input id="sc-file" name="target_file" type="text" dir="ltr" value="scrapers/catalog_scraper.py">
+              </div>
+              <div class="card-footer">
+                <button type="submit" class="btn btn-primary btn-block">בדוק ותקן סקרייפר</button>
+              </div>
+            </form>
+          </article>
+
+          <!-- Architect Agent -->
+          <article class="card scenario-card">
+            <div class="card-head">
+              <div>
+                <h3 dir="ltr">Architect Agent</h3>
+                <p class="muted text-sm">סריקת הריפו, תכנון רכיב חדש והפקת <span dir="ltr">ADR</span> מסודר.</p>
+              </div>
+              <span class="badge badge-neutral" dir="ltr">architect</span>
+            </div>
+            <form id="form-architect" class="stack-sm scenario-form">
+              <div class="grid-2-tight">
+                <div class="field">
+                  <label for="arch-component">שם רכיב</label>
+                  <input id="arch-component" name="component_name" type="text" dir="ltr" placeholder="webhook-dispatcher" required>
+                </div>
+                <div class="field">
+                  <label for="arch-env">סביבה</label>
+                  <select id="arch-env" name="environment" dir="ltr" data-env-select="dev-python"></select>
+                </div>
+              </div>
+              <div class="field">
+                <label for="arch-repo">ריפו (<span dir="ltr">owner/repo</span>)</label>
+                <input id="arch-repo" name="repo" type="text" dir="ltr" placeholder="moshem-a/gemini-bot-sandbox">
+              </div>
+              <div class="field field-grow">
+                <label for="arch-requirements">דרישות ותכולה</label>
+                <textarea id="arch-requirements" name="requirements" rows="4" dir="auto" placeholder="תאר את הדרישות הפונקציונליות, האבטחה והסקייל של הרכיב..." required></textarea>
+              </div>
+              <div class="checkbox-group">
+                <label class="checkbox-row">
+                  <input id="arch-open-pr" name="open_pr" type="checkbox" checked>
+                  <span>פתח <span dir="ltr">PR</span> עם <span dir="ltr">ADR</span></span>
+                </label>
+              </div>
+              <div class="card-footer">
+                <button type="submit" class="btn btn-primary btn-block">צור תוכנית ארכיטקטורה</button>
+              </div>
+            </form>
+          </article>
+        </div>
+
+        <!-- Custom Declarative Bots -->
+        <section class="stack-md" aria-labelledby="bots-heading">
+          <div class="section-head">
+            <div>
+              <h3 id="bots-heading">הבוטים והתרחישים שלך (<code dir="ltr">bots/*.yaml</code>)</h3>
+              <p class="muted text-sm">תרחישים דקלרטיביים שנוצרו או נשמרו בקוד הריפו.</p>
+            </div>
+            <div class="row-actions">
+              <button id="btn-reload-bots" type="button" class="btn btn-secondary btn-sm">רענן רשימה</button>
+              <button id="btn-goto-builder" type="button" class="btn btn-primary btn-sm">צור תרחיש חדש</button>
+            </div>
+          </div>
+          <div id="bots-grid" class="grid-3"></div>
+          <div id="bots-empty" class="empty-state card" hidden>
+            <p class="muted">עדיין אין בוטים שמורים בתיקיית <code dir="ltr">bots/</code>. עבור ללשונית «יצירת תרחיש חדש» כדי ליצור אחד.</p>
+          </div>
+        </section>
+
+        <!-- Active Result Panel -->
+        <section id="active-result-section" class="card result-panel stack-md" aria-live="polite" hidden>
+          <div class="section-head">
+            <h3 id="active-result-title">תוצאת ריצה פעילה</h3>
+            <button id="btn-clear-result" type="button" class="btn btn-ghost btn-sm">נקה תצוגה</button>
+          </div>
+          <div id="active-result-loading" class="loading-box" hidden>
+            <span class="spinner" aria-hidden="true"></span>
+            <div>
+              <p id="active-result-loading-text" class="font-medium">מריץ תרחיש חי מול Gemini ו-GitHub...</p>
+              <p class="muted text-sm">זמן ריצה: <span id="active-result-timer" dir="ltr">00:00</span></p>
+            </div>
+          </div>
+          <div id="active-result-error" class="banner banner-error" role="alert" hidden></div>
+          <div id="active-result-body" class="stack-md"></div>
+        </section>
+      </section>
+
+      <!-- TAB 2: Scenario Builder -->
+      <section id="panel-builder" class="tab-panel stack-lg" role="tabpanel" aria-labelledby="tab-btn-builder" data-panel="builder" hidden>
+        <div class="section-head">
+          <div>
+            <h2>יצירת תרחיש חדש</h2>
+            <p class="muted text-sm">הגדר בוט דקלרטיבי חדש עם <span dir="ltr">Gemini</span> או באמצעות הטופס המובנה, ושמור אותו כקובץ <span dir="ltr">YAML</span> ב-<code dir="ltr">bots/</code>.</p>
+          </div>
+        </div>
+
+        <!-- Quick AI Generator -->
+        <article class="card card-accent stack-md">
+          <div>
+            <h3>מחולל מהיר עם <span dir="ltr">Gemini</span></h3>
+            <p class="muted text-sm">כתוב בשפה חופשית מה תרצה שהבוט יעשה, והמערכת תמלא אוטומטית את השדות למטה לבדיקה ואישור שלך.</p>
+          </div>
+          <form id="form-bot-generate" class="stack-sm">
+            <div class="field">
+              <label for="gen-description">תיאור המשימה</label>
+              <textarea id="gen-description" name="description" rows="3" dir="auto" placeholder="תאר בעברית או באנגלית מה הבוט צריך לעשות..." required minlength="5" maxlength="2000"></textarea>
+            </div>
+            <div class="grid-3-compact">
+              <div class="field">
+                <label for="gen-repo">ריפו (אופציונלי)</label>
+                <input id="gen-repo" name="repo" type="text" dir="ltr" placeholder="moshem-a/gemini-bot-sandbox">
+              </div>
+              <div class="field">
+                <label for="gen-env">סביבת יעד</label>
+                <select id="gen-env" name="environment" dir="ltr" data-env-select="dev-python"></select>
+              </div>
+              <div class="field">
+                <label for="gen-tier">רמת מודל</label>
+                <select id="gen-tier" name="model_tier" dir="ltr" data-tier-select="fast"></select>
+              </div>
+            </div>
+            <div id="gen-error" class="banner banner-error" role="alert" hidden></div>
+            <div id="gen-preview-banner" class="banner banner-info" role="status" hidden></div>
+            <div class="row-actions">
+              <button id="btn-bot-generate" type="submit" class="btn btn-primary">צור הגדרה עם Gemini</button>
+            </div>
+          </form>
+        </article>
+
+        <!-- Structured Form -->
+        <article class="card stack-md">
+          <div>
+            <h3>הגדרת תרחיש (<span dir="ltr">YAML</span>)</h3>
+            <p class="muted text-sm">כל השדות מאומתים מול <span dir="ltr">Pydantic</span> לפני השמירה בתיקיית <code dir="ltr">bots/</code>.</p>
+          </div>
+          <form id="form-bot-save" class="stack-md">
+            <div class="grid-2">
+              <div class="field">
+                <label for="bot-name">שם מזהה (<span dir="ltr">kebab-case</span>)</label>
+                <input id="bot-name" name="name" type="text" dir="ltr" required pattern="[a-z0-9][a-z0-9_-]{0,63}" placeholder="stale-pr-watcher">
+                <p class="field-hint">אותיות אנגליות קטנות, ספרות, מקף או קו תחתון בלבד.</p>
+              </div>
+              <div class="field">
+                <label for="bot-description">תיאור קצר</label>
+                <input id="bot-description" name="description" type="text" dir="auto" required placeholder="בדיקת PRs ישנים ושליחת סיכום בוקר">
+              </div>
+            </div>
+
+            <div class="grid-3-compact">
+              <div class="field">
+                <label for="bot-env">סביבה</label>
+                <select id="bot-env" name="environment" dir="ltr" data-env-select="dev-python" required></select>
+              </div>
+              <div class="field">
+                <label for="bot-tier">רמת מודל (<span dir="ltr">model_tier</span>)</label>
+                <select id="bot-tier" name="model_tier" dir="ltr" data-tier-select="fast" required></select>
+              </div>
+              <div class="field">
+                <label for="bot-cron">תזמון (<span dir="ltr">schedule_cron</span>)</label>
+                <input id="bot-cron" name="schedule_cron" type="text" dir="ltr" placeholder="0 9 * * 1-5">
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <label for="bot-repo">ריפו ברירת מחדל (אופציונלי)</label>
+                <input id="bot-repo" name="repo" type="text" dir="ltr" placeholder="moshem-a/gemini-bot-sandbox">
+              </div>
+              <div class="field">
+                <label for="bot-target-url">כתובת יעד (אופציונלי)</label>
+                <input id="bot-target-url" name="target_url" type="url" dir="ltr" placeholder="https://books.toscrape.com/">
+              </div>
+            </div>
+
+            <fieldset class="fieldset">
+              <legend>כלים מותרים (<span dir="ltr">tools</span>)</legend>
+              <div class="tools-grid">
+                <label class="checkbox-card">
+                  <input type="checkbox" name="tools" value="list_prs">
+                  <span><strong dir="ltr">list_prs</strong><small class="muted">שליפת רשימת PRs מהריפו</small></span>
+                </label>
+                <label class="checkbox-card">
+                  <input type="checkbox" name="tools" value="get_repo_tree">
+                  <span><strong dir="ltr">get_repo_tree</strong><small class="muted">סריקת עץ הקבצים בריפו</small></span>
+                </label>
+                <label class="checkbox-card">
+                  <input type="checkbox" name="tools" value="read_repo_file">
+                  <span><strong dir="ltr">read_repo_file</strong><small class="muted">קריאת קובץ ספציפי מהריפו</small></span>
+                </label>
+                <label class="checkbox-card">
+                  <input type="checkbox" name="tools" value="fetch_url">
+                  <span><strong dir="ltr">fetch_url</strong><small class="muted">שליפת עמוד מאתר מאושר</small></span>
+                </label>
+                <label class="checkbox-card checkbox-card-warn">
+                  <input type="checkbox" name="tools" value="open_issue" id="bot-tool-open-issue">
+                  <span><strong dir="ltr">open_issue</strong><small class="muted">פתיחת Issue (פעולת כתיבה)</small></span>
+                </label>
+              </div>
+            </fieldset>
+
+            <label class="checkbox-row checkbox-highlight">
+              <input id="bot-hitl" name="hitl_required" type="checkbox">
+              <span>דרוש אישור אנושי לפני פעולת כתיבה (<span dir="ltr">hitl_required</span>)</span>
+            </label>
+
+            <div class="field">
+              <label for="bot-instruction">הנחיית מערכת (<span dir="ltr">instruction</span>)</label>
+              <textarea id="bot-instruction" name="instruction" rows="6" dir="auto" required placeholder="הנחה את הבוט כיצד לנתח את הנתונים, כיצד לנסח את הפלט, וציין שכל מידע חיצוני הוא לא-מהימן."></textarea>
+            </div>
+
+            <div id="bot-save-error" class="banner banner-error" role="alert" hidden></div>
+            <div id="bot-save-success" class="banner banner-success row-between" role="status" hidden>
+              <span id="bot-save-success-text"></span>
+              <button id="btn-jump-to-run" type="button" class="btn btn-primary btn-sm">עבור להרצה מיד</button>
+            </div>
+
+            <div class="row-actions">
+              <button id="btn-bot-save" type="submit" class="btn btn-primary">שמור תרחיש ב-bots/</button>
+              <button id="btn-bot-reset" type="button" class="btn btn-secondary">נקה טופס</button>
+            </div>
+          </form>
+        </article>
+      </section>
+
+      <!-- TAB 3: Environments -->
+      <section id="panel-envs" class="tab-panel stack-lg" role="tabpanel" aria-labelledby="tab-btn-envs" data-panel="envs" hidden>
+        <div class="section-head">
+          <div>
+            <h2>סביבות (<span dir="ltr">Snapshots</span>)</h2>
+            <p class="muted text-sm">פרופילי הרצה מבודדים עם חבילות, הרשאות, שערי <span dir="ltr">HITL</span> ושרתי <span dir="ltr">MCP</span>.</p>
+          </div>
+          <button id="btn-reload-envs" type="button" class="btn btn-secondary btn-sm">רענן סביבות</button>
+        </div>
+
+        <div id="envs-grid" class="grid-2"></div>
+
+        <details id="create-env-details" class="card details-card">
+          <summary class="details-summary">
+            <span>צור סביבה חדשה (<code dir="ltr">environments/*.yaml</code>)</span>
+          </summary>
+          <form id="form-env-save" class="stack-md details-body">
+            <div class="grid-2">
+              <div class="field">
+                <label for="env-name">שם סביבה</label>
+                <input id="env-name" name="name" type="text" dir="ltr" required pattern="[a-z0-9][a-z0-9_-]{0,63}" placeholder="dev-data">
+              </div>
+              <div class="field">
+                <label for="env-description">תיאור</label>
+                <input id="env-description" name="description" type="text" dir="auto" required placeholder="סביבת ניתוח נתונים ובדיקות">
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <label for="env-base-image"><span dir="ltr">base_image</span></label>
+                <input id="env-base-image" name="base_image" type="text" dir="ltr" value="python:3.13-slim" required>
+              </div>
+              <div class="field">
+                <label for="env-model-tier">מודל ברירת מחדל</label>
+                <select id="env-model-tier" name="model_tier_default" dir="ltr" data-tier-select="fast"></select>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <label for="env-packages">חבילות Python (מופרדות בפסיק)</label>
+                <input id="env-packages" name="packages" type="text" dir="ltr" placeholder="httpx, pytest, ruff">
+              </div>
+              <div class="field">
+                <label for="env-sys-packages">חבילות מערכת apt (מופרדות בפסיק)</label>
+                <input id="env-sys-packages" name="system_packages" type="text" dir="ltr" placeholder="git, curl">
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="env-secrets">סודות (<span dir="ltr">Secret Manager refs</span> — שורה לכל <span dir="ltr">KEY=VALUE</span>)</label>
+              <textarea id="env-secrets" name="secrets" rows="3" dir="ltr" placeholder="GITHUB_TOKEN=projects/YOUR_PROJECT/secrets/github-token/versions/latest"></textarea>
+            </div>
+
+            <div class="grid-3-compact">
+              <div class="field">
+                <label for="env-hitl-tools">כלים הדורשים <span dir="ltr">HITL</span></label>
+                <input id="env-hitl-tools" name="hitl_required_tools" type="text" dir="ltr" value="open_pr, merge_pr, deploy_prod">
+              </div>
+              <div class="field">
+                <label for="env-roles">תפקידים מורשים</label>
+                <input id="env-roles" name="allowed_roles" type="text" dir="ltr" value="engineer, platform">
+              </div>
+              <div class="field">
+                <label for="env-editors">מורשי עריכה</label>
+                <input id="env-editors" name="can_edit" type="text" dir="ltr" value="platform">
+              </div>
+            </div>
+
+            <div class="grid-3-compact">
+              <div class="field">
+                <label for="env-cpu"><span dir="ltr">CPU</span></label>
+                <input id="env-cpu" name="cpu" type="text" dir="ltr" value="1" required>
+              </div>
+              <div class="field">
+                <label for="env-memory"><span dir="ltr">Memory</span></label>
+                <input id="env-memory" name="memory" type="text" dir="ltr" value="1Gi" required>
+              </div>
+              <div class="field">
+                <label for="env-max-inst"><span dir="ltr">max_instances</span></label>
+                <input id="env-max-inst" name="max_instances" type="number" dir="ltr" min="1" max="100" value="5" required>
+              </div>
+            </div>
+
+            <div id="env-save-error" class="banner banner-error" role="alert" hidden></div>
+            <div class="row-actions">
+              <button id="btn-env-save" type="submit" class="btn btn-primary">שמור סביבה</button>
+            </div>
+          </form>
+        </details>
+      </section>
+
+      <!-- TAB 4: History & Costs -->
+      <section id="panel-history" class="tab-panel stack-lg" role="tabpanel" aria-labelledby="tab-btn-history" data-panel="history" hidden>
+        <div class="section-head">
+          <div>
+            <h2>היסטוריה ועלויות</h2>
+            <p class="muted text-sm">סיכום טוקנים ועלויות אמיתיות מתוך קבלות הריצה (<span dir="ltr">RunReceipt</span>).</p>
+          </div>
+          <button id="btn-reload-history" type="button" class="btn btn-secondary btn-sm">רענן נתונים</button>
+        </div>
+
+        <div id="cost-kpi-strip" class="kpi-grid"></div>
+
+        <article class="card stack-sm">
+          <h3>תחזית חודשית והשוואה מול <span dir="ltr">Baseline</span></h3>
+          <form id="form-cost-projection" class="projection-form">
+            <div class="field">
+              <label for="proj-runs">ריצות משוערות בחודש</label>
+              <input id="proj-runs" name="projected_runs_per_month" type="number" dir="ltr" min="1" max="100000000" value="1000">
+            </div>
+            <div class="field">
+              <label for="proj-baseline">עלות חודשית נוכחית (USD, אופציונלי)</label>
+              <input id="proj-baseline" name="baseline_monthly_usd" type="number" dir="ltr" min="0" step="0.01" placeholder="500">
+            </div>
+            <button type="submit" class="btn btn-secondary">חשב תחזית</button>
+          </form>
+          <div id="cost-projection-output" class="projection-summary"></div>
+        </article>
+
+        <div id="cost-breakdowns" class="grid-2"></div>
+
+        <article class="card stack-md">
+          <div class="section-head">
+            <h3>ריצות אחרונות</h3>
+            <span id="runs-count-label" class="muted text-sm"></span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>מזהה</th>
+                  <th>תרחיש</th>
+                  <th>סביבה</th>
+                  <th>מצב</th>
+                  <th>סטטוס</th>
+                  <th>טוקנים</th>
+                  <th>עלות (USD)</th>
+                  <th>התחלה</th>
+                </tr>
+              </thead>
+              <tbody id="runs-table-body"></tbody>
+            </table>
+          </div>
+          <p id="runs-empty" class="muted text-sm empty-inline" hidden>אין עדיין ריצות מתועדות.</p>
+        </article>
+      </section>
+
+      <!-- TAB 5: Integrations & Automation -->
+      <section id="panel-integrations" class="tab-panel stack-lg" role="tabpanel" aria-labelledby="tab-btn-integrations" data-panel="integrations" hidden>
+        <div class="section-head">
+          <div>
+            <h2>חיבורים ואוטומציה</h2>
+            <p class="muted text-sm">קטעי קונפיגורציה מוכנים לחיבור <span dir="ltr">GitHub Webhooks</span>, תזמון בענן, צ׳אט <span dir="ltr">ADK</span> והתוסף ל-<span dir="ltr">Antigravity</span>.</p>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <article class="card stack-sm">
+            <h3 dir="ltr">GitHub Webhook</h3>
+            <p class="muted text-sm">הפעל אוטומטית את <span dir="ltr">PR Review Loop</span> בכל פתיחה או עדכון של <span dir="ltr">Pull Request</span>.</p>
+            <div class="meta-list">
+              <div class="meta-row">
+                <span class="meta-label">Payload URL</span>
+                <div class="code-inline-row">
+                  <code id="webhook-url" dir="ltr"></code>
+                  <button type="button" class="btn btn-ghost btn-xs" data-copy-target="webhook-url">העתק</button>
+                </div>
+              </div>
+              <div class="meta-row">
+                <span class="meta-label">Content type</span>
+                <code dir="ltr">application/json</code>
+              </div>
+              <div class="meta-row">
+                <span class="meta-label">Secret</span>
+                <code dir="ltr">GITHUB_WEBHOOK_SECRET</code>
+              </div>
+              <div class="meta-row">
+                <span class="meta-label">אירועים</span>
+                <code dir="ltr">pull_request (opened, synchronize, reopened)</code>
+              </div>
+              <div class="meta-row">
+                <span class="meta-label">חתימה</span>
+                <code dir="ltr">X-Hub-Signature-256 (HMAC-SHA256)</code>
+              </div>
+            </div>
+            <p class="field-hint">בסביבת ייצור החלף את הכתובת המקומית בכתובת ה-<span dir="ltr">HTTPS</span> של שירות ה-<span dir="ltr">Cloud Run</span>.</p>
+          </article>
+
+          <article class="card stack-sm">
+            <h3 dir="ltr">ADK Web Chat</h3>
+            <p class="muted text-sm">הפעל ממשק שיחה אינטראקטיבי להרצת תרחישים וליצירת בוטים בשפה חופשית.</p>
+            <div class="code-block-wrap">
+              <div class="code-block-head">
+                <span dir="ltr">Terminal</span>
+                <button type="button" class="btn btn-ghost btn-xs" data-copy-target="adk-cmd">העתק</button>
+              </div>
+              <pre id="adk-cmd" dir="ltr"><code>adk web . --port 8002</code></pre>
+            </div>
+            <div class="meta-row">
+              <span class="meta-label">כתובת מקומית</span>
+              <code dir="ltr">http://127.0.0.1:8002</code>
+            </div>
+            <p class="field-hint">כולל כלים מובנים להרצת <span dir="ltr">architect</span>, <span dir="ltr">pr_review</span>, <span dir="ltr">scraping_fleet</span>, יצירת בוטים והרצת בוטים מותאמים.</p>
+          </article>
+
+          <article class="card stack-sm span-full">
+            <div class="section-head">
+              <div>
+                <h3 dir="ltr">Cloud Scheduler</h3>
+                <p class="muted text-sm">פקודות <span dir="ltr">gcloud</span> אוטומטיות עבור כל בוט שמוגדר לו <code dir="ltr">schedule_cron</code>.</p>
+              </div>
+              <span id="scheduler-count" class="badge badge-neutral"></span>
+            </div>
+            <div id="scheduler-snippets" class="stack-md"></div>
+            <p id="scheduler-empty" class="muted text-sm empty-inline" hidden>לא נמצאו בוטים עם <code dir="ltr">schedule_cron</code>. הוסף תזמון בלשונית «יצירת תרחיש חדש».</p>
+            <p class="field-hint">המלצת אבטחה: בייצור הזרק את אסימון הגישה מ-<span dir="ltr">Secret Manager</span> או השתמש באימות <span dir="ltr">OIDC</span> של <span dir="ltr">Cloud Run IAM</span>.</p>
+          </article>
+
+          <article class="card stack-sm span-full">
+            <h3 dir="ltr">Antigravity Plugin (<code dir="ltr">plugin/</code>)</h3>
+            <p class="muted text-sm">הריפו כולל חבילת תוסף מוכנה שמרכזת אוטומציות פלטפורמה ותפעול בלי להחליף את סביבת הפיתוח הקיימת של הצוות.</p>
+            <div class="grid-3-compact">
+              <div class="mini-card">
+                <strong dir="ltr">plugin/plugin.json</strong>
+                <p class="muted text-sm">מזהה התוסף <code dir="ltr">agentops-automations</code> והצעות הפעלה.</p>
+              </div>
+              <div class="mini-card">
+                <strong dir="ltr">plugin/mcp_config.json</strong>
+                <p class="muted text-sm">חיבורי <span dir="ltr">MCP</span> עם הזרקת סודות דרך משתני סביבה.</p>
+              </div>
+              <div class="mini-card">
+                <strong dir="ltr">plugin/skills/ &amp; rules/</strong>
+                <p class="muted text-sm"><span dir="ltr">architect</span>, <span dir="ltr">pr-review-loop</span>, <span dir="ltr">scraper-ops</span>, <span dir="ltr">create-automation</span>.</p>
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Native Dialog: Receipt Inspection -->
+  <dialog id="receipt-dialog" class="modal modal-lg" aria-labelledby="receipt-dialog-title">
+    <div class="modal-head">
+      <h3 id="receipt-dialog-title">פרטי ריצה</h3>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="receipt-dialog" aria-label="סגור חלון">סגור</button>
+    </div>
+    <div id="receipt-dialog-body" class="modal-body stack-md"></div>
+  </dialog>
+
+  <!-- Native Dialog: Dockerfile & Deploy -->
+  <dialog id="dockerfile-dialog" class="modal modal-lg" aria-labelledby="dockerfile-dialog-title">
+    <div class="modal-head">
+      <h3 id="dockerfile-dialog-title">Dockerfile ופקודת Deploy</h3>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="dockerfile-dialog" aria-label="סגור חלון">סגור</button>
+    </div>
+    <div id="dockerfile-dialog-body" class="modal-body stack-md"></div>
+  </dialog>
+
+  <!-- Native Dialog: Confirmation -->
+  <dialog id="confirm-dialog" class="modal modal-sm" aria-labelledby="confirm-dialog-title">
+    <div class="modal-head">
+      <h3 id="confirm-dialog-title">אישור פעולה</h3>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="confirm-dialog" aria-label="סגור חלון">סגור</button>
+    </div>
+    <div class="modal-body stack-md">
+      <p id="confirm-dialog-message"></p>
+      <div class="modal-actions">
+        <button id="confirm-dialog-accept" type="button" class="btn btn-danger">אשר מחיקה</button>
+        <button type="button" class="btn btn-secondary" data-close-dialog="confirm-dialog">ביטול</button>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>

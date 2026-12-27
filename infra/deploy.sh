@@ -151,6 +151,7 @@ SECRET_MAPPINGS="${SECRET_MAPPINGS:-AGENTOPS_API_TOKEN=agentops-api-token:latest
 
 # Note: keep --no-allow-unauthenticated so Cloud Run IAM gates all ingress (including webhooks/API).
 echo "==> Deploying ${SERVICE_NAME} to Cloud Run (scale-to-zero, IAM-protected)..."
+VERTEX_LOCATION="${VERTEX_LOCATION:-global}"
 gcloud run deploy "${SERVICE_NAME}" \
   --project="${PROJECT_ID}" \
   --region="${REGION}" \
@@ -162,7 +163,7 @@ gcloud run deploy "${SERVICE_NAME}" \
   --cpu=1 \
   --memory=1Gi \
   --no-allow-unauthenticated \
-  --set-env-vars="GOOGLE_GENAI_USE_VERTEXAI=true,GOOGLE_CLOUD_PROJECT=${PROJECT_ID},GOOGLE_CLOUD_LOCATION=${REGION},AGENTOPS_ENVIRONMENT=${ENV_NAME},AGENTOPS_DEFAULT_DEMO=false" \
+  --set-env-vars="GOOGLE_GENAI_USE_VERTEXAI=true,GOOGLE_CLOUD_PROJECT=${PROJECT_ID},GOOGLE_CLOUD_LOCATION=${VERTEX_LOCATION},AGENTOPS_ENVIRONMENT=${ENV_NAME},AGENTOPS_DEFAULT_DEMO=false" \
   --set-secrets="${SECRET_MAPPINGS}"
 
 SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" \

@@ -24,11 +24,12 @@ _SAFE_TOKEN_METRIC_RE = re.compile(
 )
 
 _SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"Bearer\s+\S+", re.IGNORECASE), "Bearer [REDACTED]"),
+    (re.compile(r"(?i)(Bearer\s+)[^\s\"'`\n\r}]+"), r"\1[REDACTED]"),
     (re.compile(r"AIza[0-9A-Za-z_-]{20,}"), "[REDACTED]"),
     (re.compile(r"gh[pousr]_[0-9A-Za-z_]{10,}"), "[REDACTED]"),
     (re.compile(r"github_pat_[0-9A-Za-z_]{10,}"), "[REDACTED]"),
 )
+_RUN_ID_RE = re.compile(r"\A[a-f0-9_-]{4,64}\Z")
 
 _SEVERITY_TO_LEVEL: dict[str, int] = {
     "DEBUG": logging.DEBUG,
@@ -140,18 +141,25 @@ class CostTracker:
         cached_input_tokens: int = 0,
         latency_ms: float = 0.0,
         demo: bool = False,
+        service_tier_override: str | None = None,
     ) -> TokenUsageRecord:
         resolved_tier, tier_cfg = resolve_tier(tier, catalog=self.catalog)
+        effective_service_tier = service_tier_override or tier_cfg.service_tier
+        pricing_cfg = (
+            tier_cfg.model_copy(update={"service_tier": effective_service_tier})
+            if service_tier_override and service_tier_override != tier_cfg.service_tier
+            else tier_cfg
+        )
         total_in = max(0, int(input_tokens))
         cached_in = min(total_in, max(0, int(cached_input_tokens)))
         out = max(0, int(output_tokens))
-        cost = calculate_cost_usd(tier_cfg, total_in, out, cached_in)
+        cost = calculate_cost_usd(pricing_cfg, total_in, out, cached_in)
 
         rec = TokenUsageRecord(
             step=step,
             tier=resolved_tier,
             model=tier_cfg.model,
-            service_tier=tier_cfg.service_tier,
+            service_tier=effective_service_tier,
             input_tokens=total_in,
             cached_input_tokens=cached_in,
             output_tokens=out,
@@ -213,6 +221,16 @@ def load_run_receipts(log_path: Path) -> list[RunReceipt]:
                     error_type=type(exc).__name__,
                 )
     return receipts
+
+
+def get_run_receipt(run_id: str, log_path: Path) -> RunReceipt | None:
+    """Return the latest `RunReceipt` matching `run_id`, or `None` if invalid or absent."""
+    if not isinstance(run_id, str) or not _RUN_ID_RE.match(run_id):
+        return None
+    for receipt in reversed(load_run_receipts(log_path)):
+        if receipt.run_id == run_id:
+            return receipt
+    return None
 
 
 def summarize_receipts(

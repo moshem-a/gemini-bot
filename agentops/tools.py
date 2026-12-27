@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlparse
 
-from agentops.config import REPO_ROOT, resolve_within, validate_safe_name
+import httpx
+from bs4 import BeautifulSoup
+
+from agentops.config import REPO_ROOT, get_settings, resolve_within, validate_safe_name
+from agentops.github_client import GitHubAPIError, GitHubClient, get_secret_stripped_env
 from agentops.schemas import (
     EnvironmentProfile,
     ScraperHealth,
@@ -67,13 +75,195 @@ index 102a9c1..8f4e21b 100644
 
 
 def _is_sensitive_filename(filename: str) -> bool:
+    lowered = filename.lower()
     return (
-        filename == ".env"
-        or filename.startswith(".env.")
-        or filename.endswith(".pem")
-        or filename.endswith(".key")
-        or filename.startswith("id_rsa")
+        lowered == ".env"
+        or lowered.startswith(".env.")
+        or lowered.endswith(".pem")
+        or lowered.endswith(".key")
+        or lowered.startswith("id_rsa")
     )
+
+
+def _check_public_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_loopback: bool,
+) -> None:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        _check_public_ip(ip_obj.ipv4_mapped, allow_loopback=allow_loopback)
+        return
+    if ip_obj.is_loopback:
+        if allow_loopback:
+            return
+        raise ValueError(f"Loopback address {ip_obj} is not allowed")
+    if (
+        ip_obj.is_private
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        raise ValueError(f"Non-public IP address {ip_obj} is not allowed")
+
+
+def validate_public_url(
+    url: str,
+    *,
+    allowed_hosts: list[str] | None = None,
+    allow_loopback: bool = False,
+) -> str:
+    """Validate an HTTP(S) URL against SSRF targets and the configured host allow-list."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("URL must be a non-empty string")
+    cleaned = url.strip()
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("URL contains forbidden whitespace or control characters")
+
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError(f"URL scheme {parsed.scheme!r} is not allowed; use http or https")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Embedded credentials in URL are not allowed")
+
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError("URL must include a hostname")
+    host_lower = hostname.lower().rstrip(".")
+    if not host_lower:
+        raise ValueError("URL must include a hostname")
+
+    if not allow_loopback and host_lower in {"localhost", "localhost.localdomain"}:
+        raise ValueError(f"Loopback hostname {host_lower!r} is not allowed")
+
+    is_ip_literal = False
+    try:
+        ip_obj = ipaddress.ip_address(host_lower)
+        is_ip_literal = True
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        _check_public_ip(ip_obj, allow_loopback=allow_loopback)
+
+    if not (allow_loopback and host_lower in {"127.0.0.1", "localhost"}):
+        raw_hosts = (
+            allowed_hosts
+            if allowed_hosts is not None
+            else get_settings().allowed_scraper_hosts
+        )
+        normalized_hosts: list[str] = []
+        for entry in raw_hosts:
+            item = str(entry).strip().lower().rstrip(".")
+            if not item:
+                continue
+            if "*" in item:
+                raise ValueError("Wildcard '*' is not allowed in allowed_hosts")
+            normalized_hosts.append(item)
+        if not any(host_lower == h or host_lower.endswith(f".{h}") for h in normalized_hosts):
+            raise ValueError(f"Host {host_lower!r} is not in allowed_scraper_hosts")
+
+    if not is_ip_literal:
+        try:
+            infos = socket.getaddrinfo(host_lower, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        except OSError:
+            infos = []
+        for info in infos:
+            addr = info[4][0]
+            try:
+                resolved_ip = ipaddress.ip_address(addr.split("%", 1)[0])
+            except ValueError:
+                continue
+            _check_public_ip(resolved_ip, allow_loopback=allow_loopback)
+
+    return cleaned
+
+
+def fetch_url_text(
+    url: str,
+    *,
+    selector: str | None = None,
+    max_bytes: int = 200_000,
+    allowed_hosts: list[str] | None = None,
+    allow_loopback: bool = False,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Safely fetch an allow-listed web page with SSRF-checked redirects and optional CSS extraction."""
+    current_url = validate_public_url(
+        url,
+        allowed_hosts=allowed_hosts,
+        allow_loopback=allow_loopback,
+    )
+    limit = max(1, int(max_bytes))
+    redirects = 0
+    status_code = 0
+    raw_bytes = b""
+    truncated = False
+
+    with httpx.Client(
+        timeout=float(timeout),
+        follow_redirects=False,
+        headers={"User-Agent": "agentops-automations/0.2"},
+    ) as client:
+        while True:
+            with client.stream("GET", current_url) as response:
+                if response.status_code in {301, 302, 303, 307, 308}:
+                    location = response.headers.get("location")
+                    if location:
+                        if redirects >= 3:
+                            raise ValueError("Too many redirects fetching URL")
+                        next_url = urljoin(current_url, location)
+                        current_url = validate_public_url(
+                            next_url,
+                            allowed_hosts=allowed_hosts,
+                            allow_loopback=allow_loopback,
+                        )
+                        redirects += 1
+                        continue
+
+                status_code = int(response.status_code)
+                chunks: list[bytes] = []
+                collected = 0
+                for chunk in response.iter_bytes():
+                    if not chunk:
+                        continue
+                    remaining = (limit + 1) - collected
+                    if len(chunk) >= remaining:
+                        chunks.append(chunk[:remaining])
+                        collected += remaining
+                        if collected > limit:
+                            truncated = True
+                            break
+                    else:
+                        chunks.append(chunk)
+                        collected += len(chunk)
+                raw_bytes = b"".join(chunks)[:limit]
+                break
+
+    html = raw_bytes.decode("utf-8", errors="replace")
+    soup = BeautifulSoup(html, "html.parser")
+    title = soup.title.get_text(strip=True)[:300] if soup.title else ""
+    text_excerpt = " ".join(soup.get_text(separator=" ", strip=True).split())[:4000]
+    html_snippet = html[:16_000]
+
+    matched_count: int | None = None
+    sample_values: list[str] = []
+    if selector is not None:
+        matched = soup.select(selector)
+        matched_count = len(matched)
+        sample_values = [item.get_text(strip=True)[:120] for item in matched[:10]]
+
+    return {
+        "url": current_url,
+        "status_code": status_code,
+        "title": title,
+        "text_excerpt": text_excerpt,
+        "html_snippet": html_snippet,
+        "truncated": truncated,
+        "selector": selector,
+        "matched_count": matched_count,
+        "sample_values": sample_values,
+    }
 
 
 def _extract_diff_files(diff_text: str) -> list[str]:
@@ -168,8 +358,9 @@ def get_pr_diff(
     *,
     demo: bool = False,
     diff_override: str | None = None,
+    github_client: GitHubClient | None = None,
 ) -> dict[str, Any]:
-    """Return PR diff metadata from an override, demo fixture, or configured MCP workflow."""
+    """Return PR diff metadata from an override, demo fixture, or the live GitHub REST API."""
     if not isinstance(repo, str) or not _REPO_SLUG_RE.match(repo):
         raise ValueError(f"Invalid repository slug: {repo!r}")
     if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
@@ -197,10 +388,42 @@ def get_pr_diff(
             "demo": True,
         }
 
-    raise RuntimeError(
-        "Live PR diff retrieval requires `diff_override` / `--diff-file` or a configured "
-        "GITHUB_MCP_URL MCP server integration."
-    )
+    owns_client = github_client is None
+    client = github_client if github_client is not None else GitHubClient.from_env()
+    try:
+        pr = client.get_pull_request(repo, pr_number)
+        diff_text = client.get_pull_request_diff(repo, pr_number)
+        pr_files = client.get_pull_request_files(repo, pr_number)
+    finally:
+        if owns_client:
+            client.close()
+
+    files = [
+        str(entry["filename"])
+        for entry in pr_files
+        if isinstance(entry, dict) and entry.get("filename")
+    ]
+    if not files and diff_text:
+        files = _extract_diff_files(diff_text)
+
+    head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+    base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
+    user = pr.get("user") if isinstance(pr.get("user"), dict) else {}
+    return {
+        "repo": repo,
+        "pr_number": pr_number,
+        "title": str(pr.get("title") or f"PR #{pr_number}"),
+        "body": str(pr.get("body") or ""),
+        "files": files,
+        "diff": diff_text,
+        "head_branch": str(head.get("ref") or ""),
+        "base_branch": str(base.get("ref") or "main"),
+        "head_sha": str(head.get("sha") or ""),
+        "pr_url": str(pr.get("html_url") or ""),
+        "author": str(user.get("login") or ""),
+        "source": "github",
+        "demo": False,
+    }
 
 
 def run_local_checks(workspace_root: Path, *, demo: bool = False) -> dict[str, Any]:
@@ -223,6 +446,7 @@ def run_local_checks(workspace_root: Path, *, demo: bool = False) -> dict[str, A
             shell=False,
             timeout=60,
             cwd=cwd,
+            env=get_secret_stripped_env(),
             capture_output=True,
             text=True,
             check=False,
@@ -252,8 +476,12 @@ def check_scraper_health(
     *,
     demo: bool = False,
     simulate_failure: bool = True,
+    target_url: str | None = None,
+    selector: str | None = None,
+    allowed_hosts: list[str] | None = None,
+    allow_loopback: bool = False,
 ) -> ScraperHealth:
-    """Check scraper health in demo mode (live mode requires an external telemetry tool)."""
+    """Check scraper health in demo mode or against a live allow-listed `target_url`."""
     safe_name = validate_safe_name(scraper_name, kind="scraper")
     if demo:
         if simulate_failure:
@@ -275,9 +503,37 @@ def check_scraper_health(
             failure_rate_pct=0.0,
         )
 
-    raise RuntimeError(
-        "Live scraper health checks require wiring a monitoring/telemetry MCP server "
-        "or running with demo=True."
+    if not target_url or not str(target_url).strip():
+        raise ValueError("target_url is required for live scraper health checks")
+
+    fetched = fetch_url_text(
+        str(target_url),
+        selector=selector,
+        allowed_hosts=allowed_hosts,
+        allow_loopback=allow_loopback,
+    )
+    status_code = int(fetched["status_code"])
+    matched_count = fetched["matched_count"]
+    sample_values = list(fetched["sample_values"])
+    healthy = status_code == 200 and (
+        selector is None or (matched_count is not None and matched_count > 0)
+    )
+    error_message: str | None = None
+    if status_code != 200:
+        error_message = f"Target URL returned HTTP {status_code}."
+    elif selector is not None and (matched_count or 0) == 0:
+        error_message = f"CSS selector {selector!r} matched 0 elements on {fetched['url']}."
+
+    return ScraperHealth(
+        scraper_name=safe_name,
+        healthy=healthy,
+        status_code=status_code,
+        error_message=error_message,
+        failure_rate_pct=0.0 if healthy else 100.0,
+        target_url=str(fetched["url"]),
+        selector=selector,
+        matched_count=matched_count,
+        sample_values=sample_values,
     )
 
 
@@ -289,6 +545,13 @@ def open_pr_and_deploy_dev(
     *,
     approved: bool = False,
     demo: bool = False,
+    repo: str | None = None,
+    updated_file_content: str | None = None,
+    base_branch: str = "main",
+    github_client: GitHubClient | None = None,
+    target_url: str | None = None,
+    updated_selector: str | None = None,
+    run_id: str | None = None,
 ) -> ScraperVerification:
     """Open a fix PR and verify in dev, enforcing HITL approval from `env.permissions`."""
     if not approved and (
@@ -304,6 +567,7 @@ def open_pr_and_deploy_dev(
         or "\\" in target_file
         or Path(target_file).is_absolute()
         or ".." in Path(target_file).parts
+        or any(_is_sensitive_filename(part) for part in target_file.split("/"))
     ):
         raise ValueError(f"Invalid target_file path: {target_file!r}")
     if not isinstance(proposed_fix, str) or not proposed_fix.strip():
@@ -320,8 +584,118 @@ def open_pr_and_deploy_dev(
             deployed_env="dev",
         )
 
-    raise RuntimeError(
-        "Live PR creation and dev deployment require configured GITHUB_MCP_URL and CI/CD credentials."
+    if not repo or not str(repo).strip():
+        raise ValueError("repo is required for live PR creation")
+    if updated_file_content is None or not str(updated_file_content).strip():
+        raise ValueError("updated_file_content is required for live PR creation")
+
+    clean_repo = str(repo).strip()
+    short_id = re.sub(r"[^a-zA-Z0-9_-]+", "", (run_id or uuid.uuid4().hex))[:8] or uuid.uuid4().hex[:8]
+    branch = f"fix/{safe_name}-{short_id}"
+    commit_msg = f"fix({safe_name}): update selector/remediation"
+
+    owns_client = github_client is None
+    client = github_client if github_client is not None else GitHubClient.from_env()
+    try:
+        client.create_branch(clean_repo, branch, from_ref=base_branch)
+        existing_sha: str | None = None
+        try:
+            _, existing_sha = client.get_file_content(clean_repo, target_file, ref=base_branch)
+        except GitHubAPIError as exc:
+            if exc.status_code != 404:
+                raise
+
+        client.upsert_file(
+            clean_repo,
+            target_file,
+            content=updated_file_content,
+            message=commit_msg,
+            branch=branch,
+            sha=existing_sha,
+        )
+        checks = client.run_pytest_on_repo_snapshot(clean_repo, branch)
+
+        selector_note = ""
+        selector_ok = True
+        if updated_selector and target_url:
+            try:
+                live_check = fetch_url_text(target_url, selector=updated_selector)
+                mc = int(live_check.get("matched_count") or 0)
+                samples = live_check.get("sample_values") or []
+                selector_ok = mc > 0
+                selector_note = (
+                    f"- Live selector check (`{updated_selector}` on `{target_url}`): "
+                    f"**{mc} match(es)** (samples: {samples[:3]})"
+                )
+            except Exception as exc:
+                selector_note = (
+                    f"- Live selector check (`{updated_selector}`): "
+                    f"skipped/failed ({type(exc).__name__})"
+                )
+
+        tests_ok = bool(checks.get("passed") or checks.get("no_tests"))
+        if checks.get("no_tests"):
+            pytest_summary = "no tests collected (exit 5)"
+        elif checks.get("passed"):
+            pytest_summary = "passed (exit 0)"
+        else:
+            pytest_summary = f"failed (exit {checks.get('returncode')})"
+
+        stdout_tail = str(checks.get("stdout") or "")[-2000:].strip()
+        stderr_tail = str(checks.get("stderr") or "")[-1000:].strip()
+        output_block = "\n".join(part for part in (stdout_tail, stderr_tail) if part) or "(no output)"
+
+        body_lines = [
+            f"## Automated Scraper Remediation: `{safe_name}`",
+            "",
+            "### Proposed Fix",
+            proposed_fix.strip(),
+            "",
+            "### Verification",
+            f"- Target file: `{target_file}`",
+            f"- Branch: `{branch}` -> `{base_branch}`",
+            f"- Pytest: **{pytest_summary}**",
+        ]
+        if selector_note:
+            body_lines.append(selector_note)
+        body_lines.extend(
+            [
+                "",
+                "<details>",
+                "<summary>pytest output</summary>",
+                "",
+                "```text",
+                output_block,
+                "```",
+                "</details>",
+                "",
+            ]
+        )
+        pr = client.create_pull_request(
+            clean_repo,
+            title=commit_msg,
+            body="\n".join(body_lines),
+            head=branch,
+            base=base_branch,
+        )
+    finally:
+        if owns_client:
+            client.close()
+
+    pr_url = str(pr.get("html_url") or "") or None
+    pr_num = pr.get("number")
+    details = (
+        f"Opened PR #{pr_num} on {clean_repo} ({branch} -> {base_branch}); "
+        f"pytest: {pytest_summary}."
+    )
+    if selector_note:
+        details = f"{details} {selector_note}"
+
+    return ScraperVerification(
+        verified=tests_ok and selector_ok,
+        details=details,
+        pr_url=pr_url,
+        deployed_env=env.name,
     )
 
 
