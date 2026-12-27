@@ -23,10 +23,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PORT=8080 \
     PYTHONPATH="/app" \
-    PATH="/opt/venv/bin:${PATH}"
+    PATH="/opt/venv/bin:${PATH}" \
+    AGENTOPS_USE_LOCAL_STORAGE="false" \
+    AGENTOPS_ENABLE_A2A="true" \
+    AGENTOPS_TRACE_TO_CLOUD="true"
 
-# Create dedicated non-root user and group (UID/GID 10001).
-RUN groupadd --gid 10001 appuser && \
+# Install minimal runtime tools (git) and create dedicated non-root user (UID/GID 10001).
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends git && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --gid 10001 appuser && \
     useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser
 
 WORKDIR /app

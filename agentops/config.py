@@ -140,6 +140,12 @@ class AppSettings:
     rate_limit_rpm: int = 60
     runs_log_path: Path = field(default_factory=lambda: REPO_ROOT / ".agentops" / "runs.jsonl")
     default_demo: bool = False
+    public_url: str | None = None
+    enable_a2a: bool = True
+    oidc_audience: str | None = None
+    allowed_oidc_emails: list[str] = field(default_factory=list)
+    trust_cloudrun_iam: bool = False
+    trace_to_cloud: bool = False
 
     def __post_init__(self) -> None:
         self.gcp_project = _optional_str(self.gcp_project)
@@ -148,6 +154,20 @@ class AppSettings:
         self.github_webhook_secret = _optional_str(self.github_webhook_secret)
         self.github_token = _optional_str(self.github_token)
         self.default_repo = _optional_str(self.default_repo)
+        self.public_url = _optional_str(self.public_url)
+        if self.public_url:
+            self.public_url = self.public_url.rstrip("/")
+        self.oidc_audience = _optional_str(self.oidc_audience)
+        if self.oidc_audience:
+            self.oidc_audience = self.oidc_audience.rstrip("/")
+        cleaned_emails: list[str] = []
+        for email in self.allowed_oidc_emails:
+            norm_email = email.strip().lower()
+            if norm_email:
+                if "*" in norm_email:
+                    raise ValueError("Wildcard '*' is not allowed in allowed_oidc_emails")
+                cleaned_emails.append(norm_email)
+        self.allowed_oidc_emails = cleaned_emails
         self.runs_log_path = Path(self.runs_log_path)
         for origin in self.allowed_origins:
             if "*" in origin:
@@ -195,6 +215,16 @@ def get_settings() -> AppSettings:
         ),
         runs_log_path=runs_log_path,
         default_demo=_parse_bool(os.environ.get("AGENTOPS_DEFAULT_DEMO"), default=False),
+        public_url=_optional_str(os.environ.get("AGENTOPS_PUBLIC_URL")),
+        enable_a2a=_parse_bool(os.environ.get("AGENTOPS_ENABLE_A2A"), default=True),
+        oidc_audience=_optional_str(os.environ.get("AGENTOPS_OIDC_AUDIENCE")),
+        allowed_oidc_emails=[
+            item.strip().lower()
+            for item in (os.environ.get("AGENTOPS_ALLOWED_OIDC_EMAILS") or "").split(",")
+            if item.strip()
+        ],
+        trust_cloudrun_iam=_parse_bool(os.environ.get("AGENTOPS_TRUST_CLOUDRUN_IAM"), default=False),
+        trace_to_cloud=_parse_bool(os.environ.get("AGENTOPS_TRACE_TO_CLOUD"), default=False),
     )
 
 

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 from collections import OrderedDict, deque
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -250,6 +253,9 @@ def _is_protected_path(path: str) -> bool:
         path == "/api"
         or path.startswith("/api/")
         or path.startswith("/adk")
+        or path == "/a2a"
+        or path.startswith("/a2a/")
+        or path in {"/.well-known/agent-card.json", "/.well-known/agent.json"}
         or path == "/auth/logout"
     )
 
@@ -263,6 +269,72 @@ def _has_valid_bearer(auth_header: str | None, expected_token: str | None) -> bo
     return hmac.compare_digest(
         provided.encode("utf-8"), expected_token.encode("utf-8")
     )
+
+
+def _verify_cloudrun_iam_token(
+    auth_header: str | None,
+    allowed_emails: frozenset[str] | list[str] | None,
+) -> bool:
+    """Validate identity claims on a Cloud Run IAM-verified OIDC JWT whose signature was stripped.
+
+    Cloud Run replaces the signature of verified `Authorization: Bearer` OIDC tokens with
+    `SIGNATURE_REMOVED_BY_GOOGLE` to prevent replay.
+    TODO(security): NEVER enable AGENTOPS_TRUST_CLOUDRUN_IAM=true on an `--allow-unauthenticated`
+    Cloud Run service; enable ONLY when Cloud Run IAM enforces `roles/run.invoker`.
+    """
+    if not os.environ.get("K_SERVICE") or not allowed_emails:
+        return False
+    if not auth_header or not auth_header.startswith("Bearer "):
+        return False
+    token = auth_header.removeprefix("Bearer ").strip()
+    parts = token.split(".")
+    if len(parts) != 3 or parts[2] != "SIGNATURE_REMOVED_BY_GOOGLE":
+        return False
+    try:
+        padded = parts[1] + ("=" * (-len(parts[1]) % 4))
+        claims = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+    except Exception:
+        return False
+    if not isinstance(claims, dict):
+        return False
+    if claims.get("iss") not in {"https://accounts.google.com", "accounts.google.com"}:
+        return False
+    if claims.get("email_verified") is not True:
+        return False
+    exp = claims.get("exp")
+    if isinstance(exp, (int, float)) and exp < time.time() - 60:
+        return False
+    email = str(claims.get("email") or "").strip().lower()
+    return email in allowed_emails
+
+
+def _verify_google_oidc(
+    auth_header: str | None,
+    audience: str | None,
+    allowed_emails: frozenset[str] | list[str] | None = None,
+) -> bool:
+    """Verify a Google-signed OIDC ID token against `audience` and optional email allow-list."""
+    if not audience or not auth_header or not auth_header.startswith("Bearer "):
+        return False
+    token = auth_header.removeprefix("Bearer ").strip()
+    if token.count(".") != 2:
+        return False
+    try:
+        from google.auth.transport import requests as google_requests
+        from google.oauth2 import id_token
+
+        claims = id_token.verify_oauth2_token(token, google_requests.Request(), audience=audience)
+    except Exception:
+        return False
+    if claims.get("iss") not in {"https://accounts.google.com", "accounts.google.com"}:
+        return False
+    if claims.get("email_verified") is not True:
+        return False
+    if allowed_emails:
+        email = str(claims.get("email") or "").strip().lower()
+        if email not in allowed_emails:
+            return False
+    return True
 
 
 def _sanitize_error(
@@ -324,6 +396,9 @@ class _SecurityGuardMiddleware:
         api_token: str | None,
         allowed_origins: list[str],
         web: bool,
+        oidc_audience: str | None = None,
+        allowed_oidc_emails: list[str] | None = None,
+        trust_cloudrun_iam: bool = False,
     ) -> None:
         self.app = app
         self.rate_limiter = rate_limiter
@@ -331,6 +406,9 @@ class _SecurityGuardMiddleware:
         self.api_token = api_token or None
         self.allowed_origins = frozenset(allowed_origins)
         self.web = web
+        self.oidc_audience = oidc_audience or None
+        self.allowed_oidc_emails = frozenset(allowed_oidc_emails or ())
+        self.trust_cloudrun_iam = bool(trust_cloudrun_iam)
 
     def _apply_headers(self, headers: MutableHeaders, *, path: str) -> None:
         if self.web and path.startswith("/adk"):
@@ -481,8 +559,8 @@ class _SecurityGuardMiddleware:
 
             wrapped_receive = replay_receive
 
-        # 3. Enforce rate limit on all paths except /healthz.
-        if path != "/healthz":
+        # 3. Enforce rate limit on all paths except health probes.
+        if path not in {"/healthz", "/health"}:
             client = scope.get("client")
             client_key = client[0] if client and client[0] else "unknown"
             if not self.rate_limiter.allow(client_key):
@@ -510,7 +588,20 @@ class _SecurityGuardMiddleware:
             if not is_allowed_preflight:
                 auth_header = headers.get("authorization")
                 if auth_header:
-                    if not _has_valid_bearer(auth_header, self.api_token):
+                    if _has_valid_bearer(auth_header, self.api_token):
+                        scope.setdefault("state", {})["auth_mode"] = "bearer"
+                    elif self.trust_cloudrun_iam and _verify_cloudrun_iam_token(
+                        auth_header, self.allowed_oidc_emails
+                    ):
+                        scope.setdefault("state", {})["auth_mode"] = "oidc"
+                    elif self.oidc_audience and await asyncio.to_thread(
+                        _verify_google_oidc,
+                        auth_header,
+                        self.oidc_audience,
+                        self.allowed_oidc_emails,
+                    ):
+                        scope.setdefault("state", {})["auth_mode"] = "oidc"
+                    else:
                         await self._send_error(
                             scope,
                             wrapped_receive,
@@ -520,7 +611,6 @@ class _SecurityGuardMiddleware:
                             extra_headers={"WWW-Authenticate": "Bearer"},
                         )
                         return
-                    scope.setdefault("state", {})["auth_mode"] = "bearer"
                 elif self.api_token:
                     session_id = _extract_cookie(
                         headers.get("cookie"), SESSION_COOKIE_NAME
@@ -866,6 +956,9 @@ def create_app(
         api_token=cfg.api_token,
         allowed_origins=allowed_origins,
         web=web,
+        oidc_audience=cfg.oidc_audience,
+        allowed_oidc_emails=cfg.allowed_oidc_emails,
+        trust_cloudrun_iam=cfg.trust_cloudrun_iam,
     )
 
     @app.get("/")
@@ -887,6 +980,7 @@ def create_app(
         return FileResponse(asset_path, media_type=media_type)
 
     @app.get("/healthz")
+    @app.get("/health")
     async def healthz() -> dict[str, str]:
         return {"status": "ok", "service": "agentops"}
 
@@ -933,14 +1027,27 @@ def create_app(
         token_configured = bool(cfg.api_token)
         session_id = request.cookies.get(SESSION_COOKIE_NAME)
         csrf_token = session_store.get(session_id) if token_configured else None
-        authenticated = csrf_token is not None or _has_valid_bearer(
-            request.headers.get("authorization"), cfg.api_token
-        )
+        auth_header = request.headers.get("authorization")
+        authenticated = csrf_token is not None or _has_valid_bearer(auth_header, cfg.api_token)
+        if not authenticated and auth_header:
+            if cfg.trust_cloudrun_iam and _verify_cloudrun_iam_token(
+                auth_header, frozenset(cfg.allowed_oidc_emails)
+            ):
+                authenticated = True
+            elif cfg.oidc_audience:
+                authenticated = await asyncio.to_thread(
+                    _verify_google_oidc,
+                    auth_header,
+                    cfg.oidc_audience,
+                    frozenset(cfg.allowed_oidc_emails),
+                )
+            if authenticated and csrf_token is None:
+                csrf_token = "oidc"
         return {
             "authenticated": authenticated,
             "csrf_token": csrf_token,
             "default_repo": cfg.default_repo,
-            "token_configured": token_configured,
+            "token_configured": token_configured or bool(cfg.oidc_audience),
         }
 
     @app.get("/api/v1/status")
@@ -1305,16 +1412,152 @@ def create_app(
         )
 
     if mount_adk:
+        use_local_storage = (
+            os.environ.get("AGENTOPS_USE_LOCAL_STORAGE", "true").strip().lower() != "false"
+        )
+        trace_enabled = cfg.trace_to_cloud
+        if trace_enabled:
+            import importlib.util
+
+            if importlib.util.find_spec("opentelemetry.exporter.cloud_trace") is None:
+                log_json(
+                    "WARNING",
+                    "AGENTOPS_TRACE_TO_CLOUD is enabled but opentelemetry-exporter-gcp-trace is not installed; disabling Cloud Trace export",
+                )
+                trace_enabled = False
         adk_app = get_fast_api_app(
             agents_dir=str(REPO_ROOT),
+            session_service_uri="memory://" if not use_local_storage else None,
+            use_local_storage=use_local_storage,
             web=web,
             allow_origins=list(allowed_origins),
             auto_create_session=True,
             max_llm_calls=25,
+            trace_to_cloud=trace_enabled,
         )
         app.mount("/adk", adk_app)
 
+        if cfg.enable_a2a:
+            _mount_a2a_agent(app, cfg)
+
     return app
+
+
+def build_a2a_agent_card_dict(public_url: str) -> dict[str, Any]:
+    """Build an A2A 0.3.0-compatible Agent Card dictionary for Gemini Enterprise."""
+    base = public_url.rstrip("/")
+    return {
+        "protocolVersion": "0.3.0",
+        "name": "AgentOps Automations",
+        "description": (
+            "Internal engineering automation agent powered by Google ADK 2.0 and Gemini 4. "
+            "Runs PR review loops, scraping fleet diagnosis with HITL approval, architecture ADR "
+            "drafting, and custom YAML bot scenarios without replacing developers' coding IDE."
+        ),
+        "url": f"{base}/a2a/agentops",
+        "version": "0.2.0",
+        "preferredTransport": "JSONRPC",
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+        "capabilities": {
+            "streaming": False,
+            "pushNotifications": False,
+            "stateTransitionHistory": True,
+        },
+        "skills": [
+            {
+                "id": "pr-review-loop",
+                "name": "PR Review Loop",
+                "description": "Review a GitHub PR, post feedback, fix issues, run pytest, and re-review.",
+                "tags": ["github", "code-review", "pr", "automation"],
+                "examples": ["Run a PR review loop on moshem-a/gemini-bot-sandbox PR 2"],
+            },
+            {
+                "id": "scraping-fleet",
+                "name": "Scraping Fleet (HITL)",
+                "description": "Monitor a web scraper URL/selector, diagnose DOM changes, pause for HITL approval, and open a fix PR.",
+                "tags": ["scraping", "monitoring", "hitl", "github"],
+                "examples": ["Check catalog-scraper on https://books.toscrape.com/ for selector p.broken-price-selector"],
+            },
+            {
+                "id": "architect-agent",
+                "name": "Architect Agent",
+                "description": "Inspect a repository, draft a structured architecture plan and ADR, and optionally open a PR.",
+                "tags": ["architecture", "adr", "design", "github"],
+                "examples": ["Draft an ADR for a webhook-dispatcher in moshem-a/gemini-bot-sandbox"],
+            },
+            {
+                "id": "custom-bots",
+                "name": "Custom Automation Bots",
+                "description": "List, create from plain language, and run declarative YAML automation bots.",
+                "tags": ["bots", "yaml", "automation", "triage"],
+                "examples": ["List open PRs in moshem-a/gemini-bot-sandbox using stale-pr-watcher"],
+            },
+        ],
+    }
+
+
+def _mount_a2a_agent(app: FastAPI, cfg: AppSettings) -> None:
+    """Attach A2A JSON-RPC and Agent Card routes for `root_agent` (v0.3 + v1.0 compatible)."""
+    try:
+        from a2a.server.tasks import InMemoryTaskStore
+        from google.adk import Runner
+        from google.adk.a2a import _compat
+        from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
+        from google.adk.sessions import InMemorySessionService
+        from agentops.agent import root_agent
+    except ImportError:
+        log_json("WARNING", "A2A extra not installed; skipping /a2a mount")
+        return
+
+    base_url = cfg.public_url or f"http://{cfg.host}:{cfg.port}"
+    card_dict = build_a2a_agent_card_dict(base_url)
+    skills = [
+        _compat.build_agent_skill(
+            id=s["id"],
+            name=s["name"],
+            description=s["description"],
+            tags=s["tags"],
+            examples=s.get("examples"),
+        )
+        for s in card_dict["skills"]
+    ]
+    agent_card = _compat.build_agent_card(
+        name=card_dict["name"],
+        description=card_dict["description"],
+        version=card_dict["version"],
+        url=card_dict["url"],
+        protocol_binding=_compat.TP_JSONRPC,
+        protocol_version="0.3.0",
+        skills=skills,
+        default_input_modes=("text/plain",),
+        default_output_modes=("text/plain",),
+    )
+
+    session_service = InMemorySessionService()
+
+    async def _runner_factory() -> Runner:
+        return Runner(
+            app_name="agentops",
+            agent=root_agent,
+            session_service=session_service,
+            auto_create_session=True,
+        )
+
+    executor = A2aAgentExecutor(runner=_runner_factory)
+    _compat.attach_a2a_routes_to_app(
+        app,
+        agent_card=agent_card,
+        agent_executor=executor,
+        task_store=InMemoryTaskStore(),
+        enable_v0_3_compat=True,
+        prefix="/a2a/agentops",
+    )
+
+    @app.get("/.well-known/agent-card.json")
+    @app.get("/.well-known/agent.json")
+    async def well_known_agent_card() -> JSONResponse:
+        return JSONResponse(card_dict)
 
 
 if __name__ == "__main__":
