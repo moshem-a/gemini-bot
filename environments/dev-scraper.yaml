@@ -1,0 +1,38 @@
+name: dev-scraper
+description: "Scraping fleet operations snapshot for monitoring, root-cause diagnosis, and HITL-gated fixes."
+base_image: python:3.13-slim
+packages:
+  - httpx
+  - beautifulsoup4
+  - pytest
+system_packages:
+  - git
+secrets:
+  SCRAPER_API_KEY: projects/YOUR_PROJECT/secrets/scraper-api-key/versions/latest
+  GITHUB_TOKEN: projects/YOUR_PROJECT/secrets/github-token/versions/latest
+mcp_servers:
+  - name: agentops-github
+    transport: streamable_http
+    url_env: GITHUB_MCP_URL
+    auth_header_env: GITHUB_MCP_TOKEN
+    tool_filter:
+      - get_pull_request
+      - get_pull_request_files
+      - create_pull_request_review
+model_tier_default: fast
+permissions:
+  allowed_roles:
+    - engineer
+    - platform
+    - ops
+  can_edit:
+    - platform
+  hitl_required_tools:
+    - open_pr
+    - deploy_dev
+    - deploy_prod
+  allowed_workspace_paths:
+    - "."
+cpu: "1"
+memory: "1Gi"
+max_instances: 5

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "agentops-github": {
+      "serverUrl": "https://your-github-mcp-host.example.com/mcp",
+      "description": "Placeholder GitHub Streamable HTTP MCP endpoint for PR diffs and reviews. Replace with your GitHub MCP server URL and supply auth via GITHUB_MCP_TOKEN in your environment or client MCP settings (never hardcode tokens here)."
+    },
+    "agentops-control-plane": {
+      "serverUrl": "http://127.0.0.1:8000/mcp",
+      "description": "Placeholder AgentOps control plane MCP endpoint (defaults to local loopback). Replace with your Cloud Run HTTPS URL after running infra/deploy.sh and authenticate via Cloud Run IAM or AGENTOPS_API_TOKEN (never hardcode tokens here)."
+    }
+  }
+}

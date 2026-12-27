@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+.env.*
+!.env.example
+.agentops/
+outputs/
+*.db
+*.sqlite*
+.DS_Store
+dist/
+build/
+*.egg-info/

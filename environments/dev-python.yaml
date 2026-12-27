@@ -1,0 +1,35 @@
+name: dev-python
+description: "Standard Python engineering snapshot for PR review, tests, and architecture workflows."
+base_image: python:3.13-slim
+packages:
+  - pytest
+  - ruff
+  - httpx
+system_packages:
+  - git
+secrets:
+  GITHUB_TOKEN: projects/YOUR_PROJECT/secrets/github-token/versions/latest
+mcp_servers:
+  - name: agentops-github
+    transport: streamable_http
+    url_env: GITHUB_MCP_URL
+    auth_header_env: GITHUB_MCP_TOKEN
+    tool_filter:
+      - get_pull_request
+      - get_pull_request_files
+      - create_pull_request_review
+model_tier_default: fast
+permissions:
+  allowed_roles:
+    - engineer
+    - platform
+  can_edit:
+    - platform
+  hitl_required_tools:
+    - merge_pr
+    - deploy_prod
+  allowed_workspace_paths:
+    - "."
+cpu: "1"
+memory: "1Gi"
+max_instances: 5

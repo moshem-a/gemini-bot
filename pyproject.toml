@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentops"
+version = "0.1.0"
+description = "Lightweight internal automation platform powered by Google ADK 2.0 and Gemini 4."
+readme = "README.md"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "google-adk[mcp]>=2.0.0",
+    "fastapi",
+    "uvicorn",
+    "pyyaml",
+    "pydantic>=2.0",
+    "pydantic-settings>=2.0",
+    "tenacity",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "httpx",
+]
+
+[project.scripts]
+agentops = "agentops.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["agentops*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

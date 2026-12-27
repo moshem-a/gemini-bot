@@ -1,0 +1,70 @@
+# Verified GA Gemini 4 models and Dec 2026 official pricing (USD per 1M tokens,
+# including thinking tokens). Flex tier offers 50% savings vs. Standard;
+# implicit context caching offers 95% savings on cached input tokens.
+version: "1"
+default_tier: fast
+committed_spend_discount_pct: 10.0
+
+tiers:
+  fast:
+    # Once gemini-helium or another provider (e.g. Claude via Vertex Model Garden /
+    # LiteLLM) is enabled in the client's project, swap `model` in one line.
+    model: gemini-4-hydrogen
+    thinking_level: low
+    service_tier: flex
+    description: "High-throughput, low-cost tier for triage, digests, monitoring, and routine edits."
+    standard_pricing:
+      input_per_1m: 1.50
+      output_per_1m: 7.50
+      cached_input_per_1m: 0.075
+    flex_pricing:
+      input_per_1m: 0.75
+      output_per_1m: 3.75
+      cached_input_per_1m: 0.0375
+    alternatives: []
+
+  coder:
+    model: gemini-4-neon
+    thinking_level: medium
+    service_tier: flex
+    description: "Balanced coding tier for PR review, root-cause diagnosis, and patch generation."
+    standard_pricing:
+      input_per_1m: 3.00
+      output_per_1m: 15.00
+      cached_input_per_1m: 0.15
+    flex_pricing:
+      input_per_1m: 1.50
+      output_per_1m: 7.50
+      cached_input_per_1m: 0.075
+    alternatives: []
+
+  architect:
+    model: gemini-4-argon
+    thinking_level: high
+    service_tier: flex
+    description: "Deep reasoning tier for system design, API contracts, and ADRs."
+    standard_pricing:
+      input_per_1m: 4.00
+      output_per_1m: 20.00
+      cached_input_per_1m: 0.20
+    flex_pricing:
+      input_per_1m: 2.00
+      output_per_1m: 10.00
+      cached_input_per_1m: 0.10
+    alternatives:
+      - gemini-4-carbon
+
+  security:
+    model: gemini-v4p1s-rev25-skimaki-cyber-permissive-raw-thoughts
+    thinking_level: high
+    service_tier: standard
+    description: "Specialized CyberStrike / security analysis tier on standard service tier."
+    standard_pricing:
+      input_per_1m: 4.00
+      output_per_1m: 20.00
+      cached_input_per_1m: 0.20
+    flex_pricing:
+      input_per_1m: 2.00
+      output_per_1m: 10.00
+      cached_input_per_1m: 0.10
+    alternatives: []
